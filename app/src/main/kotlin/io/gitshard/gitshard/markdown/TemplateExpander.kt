@@ -67,8 +67,7 @@ class TemplateExpander(
     }
 
     private companion object {
-        val PLACEHOLDER_REGEX = Regex("""\{\{\s*([a-zA-Z]+)(?::([^}]+))?\s*}}""")
-
+        val PLACEHOLDER_REGEX = Regex("""\{\{\s*([a-zA-Z]+)(?::([^}]+))?\s*\}\}""")
         val MOMENT_TOKENS = listOf(
             "YYYY" to "yyyy",
             "MMMM" to "MMMM",

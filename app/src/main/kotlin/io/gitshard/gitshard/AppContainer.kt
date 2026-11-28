@@ -1,0 +1,120 @@
+package io.gitshard.gitshard
+
+import android.content.Context
+import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.KeystoreCipher
+import io.gitshard.gitshard.core.VaultPath
+import io.gitshard.gitshard.data.NoteService
+import io.gitshard.gitshard.data.VaultIndexer
+import io.gitshard.gitshard.data.VaultStorage
+import io.gitshard.gitshard.data.db.VaultDatabase
+import io.gitshard.gitshard.data.prefs.AppPreferences
+import io.gitshard.gitshard.data.prefs.AppSettings
+import io.gitshard.gitshard.data.prefs.CredentialsStore
+import io.gitshard.gitshard.data.prefs.NoteConfigStore
+import io.gitshard.gitshard.data.prefs.VaultRegistryState
+import io.gitshard.gitshard.data.prefs.VaultRegistryStore
+import io.gitshard.gitshard.data.sync.GitSyncWorkerFactory
+import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
+import io.gitshard.gitshard.feature.editor.EditorViewModel
+import io.gitshard.gitshard.feature.files.FileTreeViewModel
+import io.gitshard.gitshard.feature.onboarding.VaultSetupViewModel
+import io.gitshard.gitshard.git.GitClient
+import io.gitshard.gitshard.git.jgit.JGitClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import java.io.File
+
+class AppContainer(context: Context) {
+
+    private val appContext = context.applicationContext
+
+    val dispatchers = AppDispatchers()
+    val appScope = CoroutineScope(SupervisorJob() + dispatchers.default)
+
+    val vaultsRootDir: File = File(appContext.filesDir, "vaults")
+
+    val appPreferences: AppPreferences = AppPreferences.create(appContext, appScope)
+    val vaultRegistry: VaultRegistryStore = VaultRegistryStore.create(appContext, appScope, dispatchers)
+    val credentialsStore: CredentialsStore = CredentialsStore.create(
+        context = appContext,
+        scope = appScope,
+        cipher = KeystoreCipher(),
+        dispatchers = dispatchers,
+    )
+    val noteConfigStore: NoteConfigStore = NoteConfigStore(dispatchers)
+
+    val appSettings: StateFlow<AppSettings> = appPreferences.settings.stateIn(
+        scope = appScope,
+        started = SharingStarted.Eagerly,
+        initialValue = AppSettings(),
+    )
+
+    val vaultRegistryState: StateFlow<VaultRegistryState?> = vaultRegistry.state.stateIn(
+        scope = appScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null,
+    )
+
+    val database: VaultDatabase = VaultDatabase.create(appContext)
+    val vaultStorage: VaultStorage = VaultStorage(dispatchers)
+    val vaultIndexer: VaultIndexer = VaultIndexer(
+        database = database,
+        storage = vaultStorage,
+        dispatchers = dispatchers,
+    )
+
+    val gitClient: GitClient = JGitClient(dispatchers)
+
+    val syncCoordinator: VaultSyncCoordinator = VaultSyncCoordinator(
+        vaultRegistry = vaultRegistry,
+        credentialsStore = credentialsStore,
+        appPreferences = appPreferences,
+        gitClient = gitClient,
+        indexer = vaultIndexer,
+        scope = appScope,
+        dispatchers = dispatchers,
+    )
+
+    val noteService: NoteService = NoteService(
+        vaultRegistry = vaultRegistry,
+        storage = vaultStorage,
+        indexer = vaultIndexer,
+        config = noteConfigStore,
+        onVaultMutated = { vaultId -> syncCoordinator.scheduleDebouncedSync(vaultId) },
+    )
+
+    val workerFactory: GitSyncWorkerFactory = GitSyncWorkerFactory(
+        syncCoordinator = syncCoordinator,
+        appPreferences = appPreferences,
+    )
+
+    fun vaultSetupViewModel(): VaultSetupViewModel = VaultSetupViewModel(
+        vaultsRootDir = vaultsRootDir,
+        vaultRegistry = vaultRegistry,
+        credentialsStore = credentialsStore,
+        gitClient = gitClient,
+        storage = vaultStorage,
+        indexer = vaultIndexer,
+        dispatchers = dispatchers,
+    )
+
+    fun fileTreeViewModel(): FileTreeViewModel = FileTreeViewModel(
+        vaultRegistry = vaultRegistry,
+        noteDao = database.noteDao(),
+        indexer = vaultIndexer,
+        noteService = noteService,
+        syncCoordinator = syncCoordinator,
+    )
+
+    fun editorViewModel(vaultId: String, notePath: String): EditorViewModel = EditorViewModel(
+        vaultId = vaultId,
+        notePath = VaultPath.of(notePath),
+        noteService = noteService,
+        appPreferences = appPreferences,
+        appScope = appScope,
+    )
+}
