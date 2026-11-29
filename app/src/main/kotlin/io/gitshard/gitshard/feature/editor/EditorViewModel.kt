@@ -3,22 +3,35 @@ package io.gitshard.gitshard.feature.editor
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
+import io.gitshard.gitshard.data.SaveNoteResult
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.prefs.AppSettings
+import io.gitshard.gitshard.data.sync.VaultExternalChange
+import io.gitshard.gitshard.git.ConflictParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -35,12 +48,27 @@ enum class EditorSaveState {
     ERROR,
 }
 
+sealed interface ExternalFileChange {
+    data class ModifiedOnDisk(
+        val diskContent: String,
+        val hasGitConflictMarkers: Boolean,
+    ) : ExternalFileChange
+
+    data object DeletedOnDisk : ExternalFileChange
+}
+
+sealed interface EditorEvent {
+    data object ReloadedFromSync : EditorEvent
+    data object Close : EditorEvent
+}
+
 data class EditorUiState(
     val vaultId: String,
     val notePath: VaultPath,
     val isLoading: Boolean = true,
     val loadError: String? = null,
     val saveState: EditorSaveState = EditorSaveState.IDLE,
+    val externalChange: ExternalFileChange? = null,
     val fontSizeSp: Int = AppSettings.DEFAULT_FONT_SIZE_SP,
     val monospace: Boolean = false,
 ) {
@@ -51,29 +79,65 @@ data class EditorUiState(
         get() = notePath.folderPath
 }
 
+internal interface EditorNoteGateway {
+    suspend fun readNote(vaultId: String, path: VaultPath): String
+    suspend fun readNoteOrNull(vaultId: String, path: VaultPath): String?
+    suspend fun saveNoteGuarded(
+        vaultId: String,
+        path: VaultPath,
+        content: String,
+        expectedBaseContent: String?,
+    ): SaveNoteResult
+    suspend fun saveConflictCopy(vaultId: String, originalPath: VaultPath, content: String): VaultPath
+}
+
+private class NoteServiceGateway(
+    private val noteService: NoteService,
+) : EditorNoteGateway {
+    override suspend fun readNote(vaultId: String, path: VaultPath): String =
+        noteService.readNote(vaultId, path)
+
+    override suspend fun readNoteOrNull(vaultId: String, path: VaultPath): String? =
+        noteService.readNoteOrNull(vaultId, path)
+
+    override suspend fun saveNoteGuarded(
+        vaultId: String,
+        path: VaultPath,
+        content: String,
+        expectedBaseContent: String?,
+    ): SaveNoteResult = noteService.saveNoteGuarded(vaultId, path, content, expectedBaseContent)
+
+    override suspend fun saveConflictCopy(vaultId: String, originalPath: VaultPath, content: String): VaultPath =
+        noteService.saveConflictCopy(vaultId, originalPath, content)
+}
+
 @OptIn(FlowPreview::class)
 class EditorViewModel internal constructor(
     val vaultId: String,
     val notePath: VaultPath,
-    private val readNote: suspend (vaultId: String, path: VaultPath) -> String,
-    private val saveNote: suspend (vaultId: String, path: VaultPath, content: String) -> Unit,
+    private val gateway: EditorNoteGateway,
+    private val externalChanges: Flow<VaultExternalChange> = emptyFlow(),
     private val appPreferences: AppPreferences,
     private val appScope: CoroutineScope,
+    private val dispatchers: AppDispatchers = AppDispatchers(),
 ) : ViewModel() {
 
     constructor(
         vaultId: String,
         notePath: VaultPath,
         noteService: NoteService,
+        externalChanges: Flow<VaultExternalChange>,
         appPreferences: AppPreferences,
         appScope: CoroutineScope,
+        dispatchers: AppDispatchers = AppDispatchers(),
     ) : this(
         vaultId = vaultId,
         notePath = notePath,
-        readNote = noteService::readNote,
-        saveNote = { id, path, content -> noteService.saveNote(id, path, content) },
+        gateway = NoteServiceGateway(noteService),
+        externalChanges = externalChanges,
         appPreferences = appPreferences,
         appScope = appScope,
+        dispatchers = dispatchers,
     )
 
     val textFieldState = TextFieldState()
@@ -81,30 +145,84 @@ class EditorViewModel internal constructor(
     private val _uiState = MutableStateFlow(EditorUiState(vaultId = vaultId, notePath = notePath))
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
+    private val _events = MutableSharedFlow<EditorEvent>(extraBufferCapacity = 4)
+    val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+
     private val saveMutex = Mutex()
+    private val loadedSignal = CompletableDeferred<Boolean>()
+
     @Volatile
     private var isLoaded = false
+
+    @Volatile
+    private var isDiscarded = false
+
+    @Volatile
+    private var isCleared = false
+
+    @Volatile
+    private var clearedSnapshot: String? = null
+
     @Volatile
     private var lastSavedContent = ""
 
     init {
         observePreferences()
+        observeExternalChanges()
         loadNote()
     }
 
     fun flushSave() {
-        if (!isLoaded) return
-        if (textFieldState.text.toString() == lastSavedContent) return
+        if (!isLoaded || isDiscarded) return
+        if (!isCleared && _uiState.value.externalChange != null) return
+        val snapshot = textFieldState.text.toString()
+        if (snapshot == lastSavedContent) return
         appScope.launch {
-            persistCurrent()
+            persistSnapshot(candidate = snapshot, forceOverwrite = false)
         }
     }
 
     fun retrySave() {
+        if (!isLoaded || isDiscarded || _uiState.value.externalChange != null) return
+        val snapshot = textFieldState.text.toString()
+        viewModelScope.launch {
+            persistSnapshot(candidate = snapshot, forceOverwrite = false)
+        }
+    }
+
+    fun resolveUseDiskVersion() {
         if (!isLoaded) return
         viewModelScope.launch {
-            persistCurrent()
+            saveMutex.withLock {
+                val diskContent = try {
+                    gateway.readNoteOrNull(vaultId, notePath)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _uiState.update { it.copy(saveState = EditorSaveState.ERROR) }
+                    return@withLock
+                }
+                if (diskContent == null) {
+                    _uiState.update { it.copy(externalChange = ExternalFileChange.DeletedOnDisk) }
+                    return@withLock
+                }
+                applyExternalReloadOnMain(diskContent)
+            }
         }
+    }
+
+    fun resolveKeepLocalVersion() {
+        if (!isLoaded) return
+        val snapshot = textFieldState.text.toString()
+        viewModelScope.launch {
+            persistSnapshot(candidate = snapshot, forceOverwrite = true)
+        }
+    }
+
+    fun discardAndClose() {
+        isDiscarded = true
+        _uiState.update { it.copy(externalChange = null) }
+        _events.tryEmit(EditorEvent.Close)
     }
 
     private fun observePreferences() {
@@ -120,10 +238,22 @@ class EditorViewModel internal constructor(
         }
     }
 
+    private fun observeExternalChanges() {
+        viewModelScope.launch {
+            externalChanges
+                .filter { it.vaultId == vaultId && notePath in it.paths }
+                .conflate()
+                .collect {
+                    if (!loadedSignal.await()) return@collect
+                    handleExternalChange()
+                }
+        }
+    }
+
     private fun loadNote() {
         viewModelScope.launch {
             try {
-                val content = readNote(vaultId, notePath)
+                val content = gateway.readNote(vaultId, notePath)
                 lastSavedContent = content
                 textFieldState.setTextAndPlaceCursorAtEnd(content)
                 textFieldState.undoState.clearHistory()
@@ -135,10 +265,13 @@ class EditorViewModel internal constructor(
                         saveState = EditorSaveState.SAVED,
                     )
                 }
+                loadedSignal.complete(true)
                 startAutosaveObserver()
             } catch (e: CancellationException) {
+                loadedSignal.complete(false)
                 throw e
             } catch (e: Exception) {
+                loadedSignal.complete(false)
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -155,7 +288,7 @@ class EditorViewModel internal constructor(
                 .distinctUntilChanged()
                 .drop(1)
                 .onEach { current ->
-                    val nextState = if (current == lastSavedContent) {
+                    val nextState = if (current == lastSavedContent && _uiState.value.externalChange == null) {
                         EditorSaveState.SAVED
                     } else {
                         EditorSaveState.DIRTY
@@ -165,32 +298,159 @@ class EditorViewModel internal constructor(
                     }
                 }
                 .debounce(AUTOSAVE_DEBOUNCE_MILLIS.milliseconds)
-                .collect {
-                    persistCurrent()
+                .collect { latest ->
+                    if (_uiState.value.externalChange == null) {
+                        persistSnapshot(candidate = latest, forceOverwrite = false)
+                    }
                 }
         }
     }
 
-    private suspend fun persistCurrent() {
+    private suspend fun handleExternalChange() {
+        if (isDiscarded) return
+        saveMutex.withLock {
+            if (!isLoaded || isDiscarded) return@withLock
+
+            val diskContent = try {
+                gateway.readNoteOrNull(vaultId, notePath)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@withLock
+            }
+
+            if (diskContent == null) {
+                _uiState.update { it.copy(externalChange = ExternalFileChange.DeletedOnDisk) }
+                return@withLock
+            }
+
+            val currentText = withContext(dispatchers.main) { textFieldState.text.toString() }
+            if (diskContent == currentText) {
+                lastSavedContent = diskContent
+                _uiState.update {
+                    it.copy(
+                        externalChange = null,
+                        saveState = EditorSaveState.SAVED,
+                    )
+                }
+                return@withLock
+            }
+
+            if (diskContent == lastSavedContent) {
+                if (_uiState.value.externalChange != null) {
+                    _uiState.update { it.copy(externalChange = null) }
+                }
+                return@withLock
+            }
+
+            val isClean = currentText == lastSavedContent &&
+                _uiState.value.saveState != EditorSaveState.ERROR &&
+                _uiState.value.externalChange == null
+
+            if (isClean) {
+                val reloaded = applyExternalReloadOnMain(diskContent, requireStillClean = true)
+                if (reloaded) {
+                    _events.tryEmit(EditorEvent.ReloadedFromSync)
+                    return@withLock
+                }
+            }
+
+            _uiState.update {
+                it.copy(
+                    externalChange = ExternalFileChange.ModifiedOnDisk(
+                        diskContent = diskContent,
+                        hasGitConflictMarkers = ConflictParser.hasConflictMarkers(diskContent),
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun applyExternalReloadOnMain(
+        diskContent: String,
+        requireStillClean: Boolean = false,
+    ): Boolean = withContext(dispatchers.main) {
+        if (requireStillClean && textFieldState.text.toString() != lastSavedContent) {
+            return@withContext false
+        }
+        lastSavedContent = diskContent
+        textFieldState.edit {
+            val previousSelection = selection
+            replace(0, length, diskContent)
+            val clampedStart = previousSelection.start.coerceIn(0, length)
+            val clampedEnd = previousSelection.end.coerceIn(0, length)
+            selection = TextRange(clampedStart, clampedEnd)
+        }
+        textFieldState.undoState.clearHistory()
+        _uiState.update {
+            it.copy(
+                externalChange = null,
+                saveState = EditorSaveState.SAVED,
+            )
+        }
+        true
+    }
+
+    private suspend fun persistSnapshot(
+        candidate: String,
+        forceOverwrite: Boolean,
+    ) {
         withContext(NonCancellable) {
             saveMutex.withLock {
-                if (!isLoaded) return@withLock
-                val candidate = textFieldState.text.toString()
-                if (candidate == lastSavedContent) {
+                if (!isLoaded || isDiscarded) return@withLock
+                if (!forceOverwrite && !isCleared && _uiState.value.externalChange != null) {
+                    return@withLock
+                }
+
+                val textToSave = if (isCleared) {
+                    clearedSnapshot ?: candidate
+                } else {
+                    withContext(dispatchers.main) { textFieldState.text.toString() }
+                }
+
+                if (!forceOverwrite && textToSave == lastSavedContent) {
                     if (_uiState.value.saveState != EditorSaveState.SAVED) {
                         _uiState.update { it.copy(saveState = EditorSaveState.SAVED) }
                     }
                     return@withLock
                 }
+
+                val expectedBase = if (forceOverwrite) null else lastSavedContent
                 _uiState.update { it.copy(saveState = EditorSaveState.SAVING) }
+
                 try {
-                    saveNote(vaultId, notePath, candidate)
-                    lastSavedContent = candidate
-                    val stillDirty = textFieldState.text.toString() != candidate
-                    _uiState.update {
-                        it.copy(
-                            saveState = if (stillDirty) EditorSaveState.DIRTY else EditorSaveState.SAVED,
-                        )
+                    when (val result = gateway.saveNoteGuarded(vaultId, notePath, textToSave, expectedBase)) {
+                        is SaveNoteResult.Saved -> {
+                            lastSavedContent = textToSave
+                            val stillDirty = if (isCleared) {
+                                clearedSnapshot != textToSave
+                            } else {
+                                withContext(dispatchers.main) { textFieldState.text.toString() != textToSave }
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    externalChange = null,
+                                    saveState = if (stillDirty) EditorSaveState.DIRTY else EditorSaveState.SAVED,
+                                )
+                            }
+                        }
+
+                        is SaveNoteResult.Conflict -> {
+                            handleSaveConflict(
+                                textToSave = textToSave,
+                                change = ExternalFileChange.ModifiedOnDisk(
+                                    diskContent = result.diskContent,
+                                    hasGitConflictMarkers = ConflictParser.hasConflictMarkers(result.diskContent),
+                                ),
+                            )
+                        }
+
+                        SaveNoteResult.DeletedExternally -> {
+                            handleSaveConflict(
+                                textToSave = textToSave,
+                                change = ExternalFileChange.DeletedOnDisk,
+                            )
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -201,8 +461,35 @@ class EditorViewModel internal constructor(
         }
     }
 
+    private suspend fun handleSaveConflict(
+        textToSave: String,
+        change: ExternalFileChange,
+    ) {
+        if (isDiscarded) return
+        if (isCleared) {
+            val finalText = clearedSnapshot ?: textToSave
+            if (runCatching { gateway.saveConflictCopy(vaultId, notePath, finalText) }.isSuccess) {
+                lastSavedContent = finalText
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                saveState = EditorSaveState.DIRTY,
+                externalChange = change,
+            )
+        }
+    }
+
     override fun onCleared() {
-        flushSave()
+        isCleared = true
+        if (!isLoaded || isDiscarded) return
+        val snapshot = textFieldState.text.toString()
+        clearedSnapshot = snapshot
+        if (snapshot == lastSavedContent) return
+        appScope.launch {
+            persistSnapshot(candidate = snapshot, forceOverwrite = false)
+        }
     }
 
     private companion object {

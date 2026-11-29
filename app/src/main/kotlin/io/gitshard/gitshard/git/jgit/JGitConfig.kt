@@ -1,8 +1,10 @@
 package io.gitshard.gitshard.git.jgit
 
+import io.gitshard.gitshard.core.AtomicFileWriter
 import org.eclipse.jgit.lib.ConfigConstants
 import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.storage.file.WindowCacheConfig
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 object JGitConfig {
@@ -12,6 +14,10 @@ object JGitConfig {
     const val PACKED_GIT_WINDOW_SIZE_BYTES: Int = 8 * 1024
     const val DELTA_BASE_CACHE_LIMIT_BYTES: Int = 4 * 1024 * 1024
     const val NETWORK_TIMEOUT_SECONDS: Int = 30
+
+    private val INTERNAL_EXCLUDE_PATTERNS = listOf(
+        AtomicFileWriter.TEMP_FILE_GLOB,
+    )
 
     private val installed = AtomicBoolean(false)
 
@@ -51,5 +57,27 @@ object JGitConfig {
         if (dirty) {
             config.save()
         }
+        ensureInternalExcludes(repository)
+    }
+
+    fun ensureInternalExcludes(repository: Repository) {
+        val gitDir = repository.directory ?: return
+        val excludeFile = File(File(gitDir, "info"), "exclude")
+        val existingText = if (excludeFile.isFile) excludeFile.readText(Charsets.UTF_8) else ""
+        val existingLines = existingText.lineSequence().mapTo(HashSet()) { it.trim() }
+
+        val missing = INTERNAL_EXCLUDE_PATTERNS.filterNot { it in existingLines }
+        if (missing.isEmpty()) return
+
+        excludeFile.parentFile?.mkdirs()
+        val addition = buildString {
+            if (existingText.isNotEmpty() && !existingText.endsWith('\n')) {
+                appendLine()
+            }
+            for (pattern in missing) {
+                appendLine(pattern)
+            }
+        }
+        excludeFile.appendText(addition, Charsets.UTF_8)
     }
 }

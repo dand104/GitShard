@@ -1,6 +1,7 @@
 package io.gitshard.gitshard.data.sync
 
 import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.VaultIndexer
 import io.gitshard.gitshard.data.prefs.AppPreferences
@@ -9,6 +10,7 @@ import io.gitshard.gitshard.data.prefs.CredentialsStore
 import io.gitshard.gitshard.data.prefs.VaultConfig
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.git.CommitResult
+import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.GitCredentials
 import io.gitshard.gitshard.git.GitException
@@ -21,7 +23,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -45,6 +50,12 @@ enum class SyncPhase {
     INDEXING,
     PUSHING,
 }
+
+data class VaultExternalChange(
+    val vaultId: String,
+    val paths: Set<VaultPath>,
+    val isConflict: Boolean = false,
+)
 
 sealed interface VaultSyncState {
     data object Idle : VaultSyncState
@@ -74,6 +85,7 @@ class VaultSyncCoordinator internal constructor(
     private val gitClient: GitClient,
     private val reindexPaths: suspend (vaultId: String, vaultRoot: File, paths: Collection<VaultPath>) -> Unit,
     private val scope: CoroutineScope,
+    private val lockManager: VaultLockManager = VaultLockManager(),
     private val dispatchers: AppDispatchers = AppDispatchers(),
     private val clock: Clock = Clock.systemDefaultZone(),
 ) {
@@ -84,6 +96,7 @@ class VaultSyncCoordinator internal constructor(
         gitClient: GitClient,
         indexer: VaultIndexer,
         scope: CoroutineScope,
+        lockManager: VaultLockManager = VaultLockManager(),
         dispatchers: AppDispatchers = AppDispatchers(),
         clock: Clock = Clock.systemDefaultZone(),
     ) : this(
@@ -95,15 +108,18 @@ class VaultSyncCoordinator internal constructor(
             indexer.reindexPaths(vaultId, vaultRoot, paths)
         },
         scope = scope,
+        lockManager = lockManager,
         dispatchers = dispatchers,
         clock = clock,
     )
 
-    private val vaultLocks = ConcurrentHashMap<String, Mutex>()
+    private val syncLocks = ConcurrentHashMap<String, Mutex>()
     private val debounceJobs = ConcurrentHashMap<String, Job>()
     private val _syncStates = MutableStateFlow(emptyMap<String, VaultSyncState>())
+    private val _externalChanges = MutableSharedFlow<VaultExternalChange>(extraBufferCapacity = 64)
 
     val syncStates = _syncStates.asStateFlow()
+    val externalChanges: SharedFlow<VaultExternalChange> = _externalChanges.asSharedFlow()
 
     fun observeState(vaultId: String): Flow<VaultSyncState> =
         syncStates.map { it[vaultId] ?: VaultSyncState.Idle }.distinctUntilChanged()
@@ -130,6 +146,17 @@ class VaultSyncCoordinator internal constructor(
     fun clearVaultState(vaultId: String) {
         cancelDebouncedSync(vaultId)
         _syncStates.update { it - vaultId }
+        scope.launch(dispatchers.io) {
+            val syncMutex = syncLocks[vaultId]
+            if (syncMutex != null) {
+                syncMutex.withLock {
+                    lockManager.release(vaultId)
+                    syncLocks.remove(vaultId, syncMutex)
+                }
+            } else {
+                lockManager.release(vaultId)
+            }
+        }
     }
 
     suspend fun sync(
@@ -145,7 +172,7 @@ class VaultSyncCoordinator internal constructor(
         val vaults = vaultRegistry.getAllVaults()
         val results = LinkedHashMap<String, SyncResult>(vaults.size)
         for (vault in vaults) {
-            withVaultLock(vault.id) {
+            withSyncLock(vault.id) {
                 if (vault.rootDir.isDirectory && gitClient.isGitRepository(vault.rootDir)) {
                     cancelDebouncedSync(vault.id)
                     results[vault.id] = runSyncLocked(vault = vault, commitMessage = null)
@@ -159,17 +186,17 @@ class VaultSyncCoordinator internal constructor(
         vaultId: String,
         commitMessage: String?,
         cancelPendingDebounce: Boolean,
-    ): SyncResult = withVaultLock(vaultId) {
+    ): SyncResult = withSyncLock(vaultId) {
         if (cancelPendingDebounce) {
             cancelDebouncedSync(vaultId)
         }
         val vault = vaultRegistry.getVault(vaultId)
-            ?: return@withVaultLock SyncResult.Error("Vault '$vaultId' is not registered")
+            ?: return@withSyncLock SyncResult.Error("Vault '$vaultId' is not registered")
 
         if (!vault.rootDir.isDirectory || !gitClient.isGitRepository(vault.rootDir)) {
             val message = "Vault '${vault.name}' is not a Git repository"
             updateState(vaultId, VaultSyncState.Failed(clock.millis(), message))
-            return@withVaultLock SyncResult.Error(message)
+            return@withSyncLock SyncResult.Error(message)
         }
 
         runSyncLocked(vault = vault, commitMessage = commitMessage)
@@ -202,57 +229,113 @@ class VaultSyncCoordinator internal constructor(
                 }
             }
 
-            updateState(vaultId, VaultSyncState.Syncing(SyncPhase.COMMITTING))
             val effectiveMessage = commitMessage?.trim()?.takeIf { it.isNotEmpty() } ?: defaultCommitMessage()
-            val committedId = when (val commit = gitClient.commitAllIfDirty(vault.rootDir, effectiveMessage, vault.author)) {
-                is CommitResult.Committed -> commit.commitId
+            updateState(vaultId, VaultSyncState.Syncing(SyncPhase.COMMITTING))
+            val (initialCommit, initialVersion) = lockManager.withWorkTreeLock(vaultId) {
+                gitClient.commitAllIfDirty(vault.rootDir, effectiveMessage, vault.author) to
+                    lockManager.mutationVersion(vaultId)
+            }
+            var committedId: String? = when (initialCommit) {
+                is CommitResult.Committed -> initialCommit.commitId
                 CommitResult.NothingToCommit -> null
                 is CommitResult.HasConflicts -> {
                     return finish(
-                        state = VaultSyncState.Conflicts(clock.millis(), commit.paths),
-                        result = SyncResult.Conflicts(commit.paths),
+                        state = VaultSyncState.Conflicts(clock.millis(), initialCommit.paths),
+                        result = SyncResult.Conflicts(initialCommit.paths),
                     )
                 }
             }
-
+            var syncedWorkTreeVersion = initialVersion
             val pulledPaths = LinkedHashSet<VaultPath>()
             var lastNonFastForward: PushResult.RejectedNonFastForward? = null
             repeat(MAX_PUSH_ATTEMPTS) {
                 updateState(vaultId, VaultSyncState.Syncing(SyncPhase.PULLING))
-                when (val pull = gitClient.pull(vault.rootDir, credentials, vault.author)) {
-                    PullResult.NoRemote -> {
+                when (val fetched = gitClient.fetch(vault.rootDir, credentials)) {
+                    FetchResult.NoRemote -> {
                         val result = syncedOrUpToDate(committedId, pulledPaths, pushed = false)
                         return finish(VaultSyncState.Synced(clock.millis(), result), result)
                     }
 
-                    PullResult.UpToDate -> Unit
-
-                    is PullResult.Merged -> {
-                        if (pull.changedPaths.isNotEmpty()) {
-                            pulledPaths.addAll(pull.changedPaths)
-                            updateState(vaultId, VaultSyncState.Syncing(SyncPhase.INDEXING))
-                            reindexPaths(vaultId, vault.rootDir, pull.changedPaths)
-                        }
-                    }
-
-                    is PullResult.Conflicts -> {
-                        val affectedPaths = collectChangedPaths(vault.rootDir, pull.paths)
-                        if (affectedPaths.isNotEmpty()) {
-                            updateState(vaultId, VaultSyncState.Syncing(SyncPhase.INDEXING))
-                            reindexPaths(vaultId, vault.rootDir, affectedPaths)
-                        }
+                    is FetchResult.Failed -> {
                         return finish(
-                            state = VaultSyncState.Conflicts(clock.millis(), pull.paths),
-                            result = SyncResult.Conflicts(pull.paths),
+                            state = VaultSyncState.Failed(clock.millis(), fetched.message),
+                            result = SyncResult.Error(fetched.message, isRetryable = fetched.isRetryable),
                         )
                     }
 
-                    is PullResult.Failed -> {
-                        return finish(
-                            state = VaultSyncState.Failed(clock.millis(), pull.message),
-                            result = SyncResult.Error(pull.message, isRetryable = pull.isRetryable),
-                        )
+                    FetchResult.Fetched -> Unit
+                }
+
+                val mergeOutcome = lockManager.withWorkTreeLock(vaultId) {
+                    val currentVersion = lockManager.mutationVersion(vaultId)
+                    if (currentVersion != syncedWorkTreeVersion) {
+                        when (val preMergeCommit = gitClient.commitAllIfDirty(vault.rootDir, effectiveMessage, vault.author)) {
+                            is CommitResult.Committed -> committedId = preMergeCommit.commitId
+                            CommitResult.NothingToCommit -> Unit
+                            is CommitResult.HasConflicts -> {
+                                return@withWorkTreeLock MergeStepOutcome.Stop(
+                                    state = VaultSyncState.Conflicts(clock.millis(), preMergeCommit.paths),
+                                    result = SyncResult.Conflicts(preMergeCommit.paths),
+                                )
+                            }
+                        }
+                        syncedWorkTreeVersion = currentVersion
                     }
+
+                    when (val pull = gitClient.mergeFetched(vault.rootDir, vault.author)) {
+                        PullResult.NoRemote -> {
+                            val result = syncedOrUpToDate(committedId, pulledPaths, pushed = false)
+                            MergeStepOutcome.Stop(VaultSyncState.Synced(clock.millis(), result), result)
+                        }
+
+                        PullResult.UpToDate -> MergeStepOutcome.Continue
+
+                        is PullResult.Merged -> {
+                            if (pull.changedPaths.isNotEmpty()) {
+                                pulledPaths.addAll(pull.changedPaths)
+                                updateState(vaultId, VaultSyncState.Syncing(SyncPhase.INDEXING))
+                                reindexPaths(vaultId, vault.rootDir, pull.changedPaths)
+                                _externalChanges.tryEmit(
+                                    VaultExternalChange(
+                                        vaultId = vaultId,
+                                        paths = pull.changedPaths,
+                                        isConflict = false,
+                                    ),
+                                )
+                            }
+                            MergeStepOutcome.Continue
+                        }
+
+                        is PullResult.Conflicts -> {
+                            val affectedPaths = collectChangedPaths(vault.rootDir, pull.paths)
+                            if (affectedPaths.isNotEmpty()) {
+                                updateState(vaultId, VaultSyncState.Syncing(SyncPhase.INDEXING))
+                                reindexPaths(vaultId, vault.rootDir, affectedPaths)
+                                _externalChanges.tryEmit(
+                                    VaultExternalChange(
+                                        vaultId = vaultId,
+                                        paths = affectedPaths,
+                                        isConflict = true,
+                                    ),
+                                )
+                            }
+                            MergeStepOutcome.Stop(
+                                state = VaultSyncState.Conflicts(clock.millis(), pull.paths),
+                                result = SyncResult.Conflicts(pull.paths),
+                            )
+                        }
+
+                        is PullResult.Failed -> {
+                            MergeStepOutcome.Stop(
+                                state = VaultSyncState.Failed(clock.millis(), pull.message),
+                                result = SyncResult.Error(pull.message, isRetryable = pull.isRetryable),
+                            )
+                        }
+                    }
+                }
+
+                if (mergeOutcome is MergeStepOutcome.Stop) {
+                    return finish(mergeOutcome.state, mergeOutcome.result)
                 }
 
                 updateState(vaultId, VaultSyncState.Syncing(SyncPhase.PUSHING))
@@ -312,6 +395,11 @@ class VaultSyncCoordinator internal constructor(
         }
     }
 
+    private sealed interface MergeStepOutcome {
+        data object Continue : MergeStepOutcome
+        data class Stop(val state: VaultSyncState, val result: SyncResult) : MergeStepOutcome
+    }
+
     private fun cancelDebouncedSync(vaultId: String) {
         debounceJobs.remove(vaultId)?.cancel()
     }
@@ -346,9 +434,9 @@ class VaultSyncCoordinator internal constructor(
         _syncStates.update { it + (vaultId to state) }
     }
 
-    private suspend fun <T> withVaultLock(vaultId: String, block: suspend () -> T): T =
+    private suspend fun <T> withSyncLock(vaultId: String, block: suspend () -> T): T =
         withContext(dispatchers.io) {
-            val mutex = vaultLocks.computeIfAbsent(vaultId) { Mutex() }
+            val mutex = syncLocks.computeIfAbsent(vaultId) { Mutex() }
             mutex.withLock { block() }
         }
 

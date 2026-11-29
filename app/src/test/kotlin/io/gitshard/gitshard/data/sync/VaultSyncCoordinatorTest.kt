@@ -1,9 +1,9 @@
 package io.gitshard.gitshard.data.sync
 
-import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.AtomicFileWriter
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.prefs.CredentialsStore
@@ -11,6 +11,7 @@ import io.gitshard.gitshard.data.prefs.VaultConfig
 import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.git.CommitResult
+import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.GitAuthor
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.GitCommit
@@ -26,6 +27,7 @@ import io.gitshard.gitshard.git.jgit.JGitClient
 import io.gitshard.gitshard.testutil.InMemoryDataStore
 import io.gitshard.gitshard.testutil.IsolatedJGitRule
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -47,7 +49,9 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class VaultSyncCoordinatorTest {
 
     @get:Rule
@@ -290,18 +294,18 @@ class VaultSyncCoordinatorTest {
         harness.registry.upsert(VaultConfig(id = "v1", name = "Main", rootPath = vaultDir.path))
 
         harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(1_000L)
+        advanceTimeBy(1_000L.milliseconds)
         runCurrent()
         assertEquals(0, syncCount)
 
         // Second edit resets timer.
         harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(1_500L)
+        advanceTimeBy(1_500L.milliseconds)
         runCurrent()
         assertEquals(0, syncCount)
 
         // First debounced sync starts and suspends inside pull.
-        advanceTimeBy(500L)
+        advanceTimeBy(500L.milliseconds)
         runCurrent()
         pullEntered.await()
         assertEquals(1, syncCount)
@@ -313,32 +317,32 @@ class VaultSyncCoordinatorTest {
         assertEquals(1, syncCount)
 
         // Second debounced sync throws GitException(NETWORK) — must set Failed and keep scope alive.
-        advanceTimeBy(2_000L)
+        advanceTimeBy(2_000L.milliseconds)
         runCurrent()
         assertEquals(2, syncCount)
         assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Failed)
 
         // Third debounced sync still runs and recovers.
         harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(2_000L)
+        advanceTimeBy(2_000L.milliseconds)
         runCurrent()
         assertEquals(3, syncCount)
         assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Synced)
 
         // Manual sync cancels pending debounce timer.
         harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(500L)
+        advanceTimeBy(500L.milliseconds)
         runCurrent()
         assertEquals(SyncResult.UpToDate, harness.coordinator.sync("v1"))
         assertEquals(4, syncCount)
-        advanceTimeBy(3_000L)
+        advanceTimeBy(3_000L.milliseconds)
         runCurrent()
         assertEquals(4, syncCount)
 
         // Disabling autoSync suppresses debounced syncs.
         harness.prefs.setAutoSyncEnabled(false)
         harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(5_000L)
+        advanceTimeBy(5_000L.milliseconds)
         runCurrent()
         assertEquals(4, syncCount)
     }
@@ -400,6 +404,133 @@ class VaultSyncCoordinatorTest {
     }
 
     @Test
+    fun `allows worktree writes during fetch re-commits before merge and emits externalChanges`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val (desktopDir, mobileDir, remoteUri) = createPairedJGitRepos(gitClient)
+
+        AtomicFileWriter.writeText(File(desktopDir, "RemoteNote.md"), "# From Desktop\n")
+        gitClient.commitAllIfDirty(desktopDir, "Desktop change")
+        assertEquals(PushResult.Pushed, gitClient.push(desktopDir))
+
+        val fetchEntered = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        val lockManager = VaultLockManager()
+
+        val gatedGit = object : GitClient by gitClient {
+            override suspend fun fetch(repoDir: File, credentials: GitCredentials): FetchResult {
+                fetchEntered.complete(Unit)
+                releaseFetch.await()
+                return gitClient.fetch(repoDir, credentials)
+            }
+        }
+
+        val harness = createHarness(
+            gitClient = gatedGit,
+            dispatchers = dispatchers,
+            lockManager = lockManager,
+        )
+        harness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+        )
+
+        val emitted = ArrayList<VaultExternalChange>()
+        val collectJob = launch { harness.coordinator.externalChanges.collect(emitted::add) }
+        runCurrent()
+
+        val syncJob = async { harness.coordinator.sync("v1") }
+        fetchEntered.await()
+
+        lockManager.withWorkTreeLock("v1") {
+            AtomicFileWriter.writeText(File(mobileDir, "DuringFetch.md"), "# Edited mid-fetch\n")
+            lockManager.markMutated("v1")
+        }
+
+        releaseFetch.complete(Unit)
+        val result = syncJob.await()
+        runCurrent()
+        collectJob.cancel()
+
+        assertTrue(result is SyncResult.Synced && result.pushed)
+        assertEquals(setOf(VaultPath.of("RemoteNote.md")), emitted.single().paths)
+        assertTrue(gitClient.status(mobileDir).isClean)
+        assertEquals("# Edited mid-fetch\n", File(mobileDir, "DuringFetch.md").readText())
+    }
+
+    @Test
+    fun `skips redundant pre-merge commit when worktree is untouched during fetch`() = runTest {
+        val dispatchers = testDispatchers()
+        val vaultDir = tempFolder.newFolder("vault-no-extra-commit")
+        var commitCalls = 0
+
+        val fakeGit = FakeGitClient(
+            onCommit = { _, _, _ ->
+                commitCalls++
+                CommitResult.NothingToCommit
+            },
+        )
+        val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "Main", rootPath = vaultDir.path))
+
+        assertEquals(SyncResult.UpToDate, harness.coordinator.sync("v1"))
+        assertEquals(1, commitCalls)
+    }
+
+    @Test
+    fun `emits conflict externalChange when mid-fetch edit collides with remote edit on same file`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val (desktopDir, mobileDir, remoteUri) = createPairedJGitRepos(gitClient)
+
+        AtomicFileWriter.writeText(File(desktopDir, "Home.md"), "# Home\nDesktop edit\n")
+        gitClient.commitAllIfDirty(desktopDir, "Desktop edit")
+        assertEquals(PushResult.Pushed, gitClient.push(desktopDir))
+
+        val fetchEntered = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        val lockManager = VaultLockManager()
+
+        val gatedGit = object : GitClient by gitClient {
+            override suspend fun fetch(repoDir: File, credentials: GitCredentials): FetchResult {
+                fetchEntered.complete(Unit)
+                releaseFetch.await()
+                return gitClient.fetch(repoDir, credentials)
+            }
+        }
+
+        val harness = createHarness(
+            gitClient = gatedGit,
+            dispatchers = dispatchers,
+            lockManager = lockManager,
+        )
+        harness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+        )
+
+        val emitted = ArrayList<VaultExternalChange>()
+        val collectJob = launch { harness.coordinator.externalChanges.collect(emitted::add) }
+        runCurrent()
+
+        val syncJob = async { harness.coordinator.sync("v1") }
+        fetchEntered.await()
+
+        lockManager.withWorkTreeLock("v1") {
+            AtomicFileWriter.writeText(File(mobileDir, "Home.md"), "# Home\nMobile mid-fetch edit\n")
+            lockManager.markMutated("v1")
+        }
+
+        releaseFetch.complete(Unit)
+        val result = syncJob.await()
+        runCurrent()
+        collectJob.cancel()
+
+        assertEquals(SyncResult.Conflicts(setOf(VaultPath.of("Home.md"))), result)
+        val change = emitted.single()
+        assertTrue(change.isConflict)
+        assertTrue(VaultPath.of("Home.md") in change.paths)
+    }
+
+    @Test
     fun `restores previous state on coroutine cancellation`() = runTest {
         val dispatchers = testDispatchers()
         val vaultDir = tempFolder.newFolder("vault-cancel")
@@ -448,10 +579,11 @@ class VaultSyncCoordinatorTest {
     private fun TestScope.createHarness(
         gitClient: GitClient,
         dispatchers: AppDispatchers,
+        lockManager: VaultLockManager = VaultLockManager(),
         failDecrypt: Boolean = false,
         onReindex: suspend (String, File, Collection<VaultPath>) -> Unit = { _, _, _ -> },
     ): Harness {
-        val prefs = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences()))
+        val prefs = AppPreferences(InMemoryDataStore(emptyPreferences()))
         val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
         val credentials = CredentialsStore(
             dataStore = InMemoryDataStore(emptyPreferences()),
@@ -469,6 +601,7 @@ class VaultSyncCoordinatorTest {
             gitClient = gitClient,
             reindexPaths = onReindex,
             scope = backgroundScope,
+            lockManager = lockManager,
             dispatchers = dispatchers,
             clock = fixedClock,
         )
@@ -485,6 +618,7 @@ class VaultSyncCoordinatorTest {
     private class FakeGitClient(
         private val onIsRepo: (File) -> Boolean = { true },
         private val onCommit: suspend (File, String, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
+        private val onFetch: suspend (File, GitCredentials) -> FetchResult = { _, _ -> FetchResult.Fetched },
         private val onPull: suspend (File, GitCredentials, GitAuthor) -> PullResult = { _, _, _ -> PullResult.UpToDate },
         private val onPush: suspend (File, GitCredentials) -> PushResult = { _, _ -> PushResult.UpToDate },
         private val onStatus: suspend (File) -> GitStatusSnapshot = {
@@ -497,6 +631,10 @@ class VaultSyncCoordinatorTest {
         override suspend fun status(repoDir: File): GitStatusSnapshot = onStatus(repoDir)
         override suspend fun commitAllIfDirty(repoDir: File, message: String, author: GitAuthor): CommitResult =
             onCommit(repoDir, message, author)
+        override suspend fun fetch(repoDir: File, credentials: GitCredentials): FetchResult =
+            onFetch(repoDir, credentials)
+        override suspend fun mergeFetched(repoDir: File, author: GitAuthor): PullResult =
+            onPull(repoDir, GitCredentials.None, author)
         override suspend fun pull(repoDir: File, credentials: GitCredentials, author: GitAuthor): PullResult =
             onPull(repoDir, credentials, author)
         override suspend fun push(repoDir: File, credentials: GitCredentials): PushResult =

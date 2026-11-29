@@ -2,6 +2,7 @@ package io.gitshard.gitshard.data
 
 import androidx.room.withTransaction
 import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.db.VaultDatabase
 import io.gitshard.gitshard.data.db.entity.NoteEntity
@@ -30,6 +31,7 @@ data class IndexSyncReport(
 class VaultIndexer(
     private val database: VaultDatabase,
     private val storage: VaultStorage,
+    private val lockManager: VaultLockManager = VaultLockManager(),
     private val parser: BaseParser = BaseParser(),
     private val dispatchers: AppDispatchers = AppDispatchers(),
 ) {
@@ -39,54 +41,56 @@ class VaultIndexer(
     private val graphDao = database.graphDao()
 
     suspend fun syncWithDisk(vaultId: String, vaultRoot: File): IndexSyncReport =
-        withVaultLock(vaultId) {
-            val scan = storage.scanVault(vaultRoot)
-            val diskAllPaths = scan.allPaths.toHashSet()
-            val previousAllPaths = cachedPathsByVault[vaultId]
-            val pathSetChanged = previousAllPaths == null || previousAllPaths != diskAllPaths
+        lockManager.withWorkTreeLock(vaultId) {
+            withVaultLock(vaultId) {
+                val scan = storage.scanVault(vaultRoot)
+                val diskAllPaths = scan.allPaths.toHashSet()
+                val previousAllPaths = cachedPathsByVault[vaultId]
+                val pathSetChanged = previousAllPaths == null || previousAllPaths != diskAllPaths
 
-            val existingByPath = noteDao.getSyncMeta(vaultId).associateBy { it.path }
-            val diskByPath = scan.markdownFiles.associateBy { it.path.value }
+                val existingByPath = noteDao.getSyncMeta(vaultId).associateBy { it.path }
+                val diskByPath = scan.markdownFiles.associateBy { it.path.value }
 
-            val deletedPaths = existingByPath.keys.filter { it !in diskByPath }
-            val changedEntries = ArrayList<VaultFileEntry>()
-            var addedCount = 0
-            var unchangedCount = 0
+                val deletedPaths = existingByPath.keys.filter { it !in diskByPath }
+                val changedEntries = ArrayList<VaultFileEntry>()
+                var addedCount = 0
+                var unchangedCount = 0
 
-            for (entry in scan.markdownFiles) {
-                val cached = existingByPath[entry.path.value]
-                if (cached == null) {
-                    addedCount++
-                    changedEntries.add(entry)
-                } else if (cached.lastModified != entry.lastModified || cached.fileSize != entry.fileSize) {
-                    changedEntries.add(entry)
-                } else {
-                    unchangedCount++
+                for (entry in scan.markdownFiles) {
+                    val cached = existingByPath[entry.path.value]
+                    if (cached == null) {
+                        addedCount++
+                        changedEntries.add(entry)
+                    } else if (cached.lastModified != entry.lastModified || cached.fileSize != entry.fileSize) {
+                        changedEntries.add(entry)
+                    } else {
+                        unchangedCount++
+                    }
                 }
+
+                val pathIndex = VaultPathIndex(scan.allPaths)
+                val prepared = changedEntries.mapNotNull { entry ->
+                    val content = storage.readTextOrNull(vaultRoot, entry.path) ?: return@mapNotNull null
+                    prepareNoteData(vaultId, entry, content, pathIndex)
+                }
+                val shouldReconcileLinks = addedCount > 0 || deletedPaths.isNotEmpty() || pathSetChanged
+
+                val relinkedCount = commitBatch(
+                    vaultId = vaultId,
+                    toDelete = deletedPaths,
+                    prepared = prepared,
+                    pathIndex = pathIndex,
+                    reconcileLinks = shouldReconcileLinks,
+                )
+                cachedPathsByVault[vaultId] = diskAllPaths.toMutableSet()
+
+                IndexSyncReport(
+                    indexedCount = prepared.size,
+                    deletedCount = deletedPaths.size,
+                    unchangedCount = unchangedCount,
+                    relinkedCount = relinkedCount,
+                )
             }
-
-            val pathIndex = VaultPathIndex(scan.allPaths)
-            val prepared = changedEntries.mapNotNull { entry ->
-                val content = storage.readTextOrNull(vaultRoot, entry.path) ?: return@mapNotNull null
-                prepareNoteData(vaultId, entry, content, pathIndex)
-            }
-            val shouldReconcileLinks = addedCount > 0 || deletedPaths.isNotEmpty() || pathSetChanged
-
-            val relinkedCount = commitBatch(
-                vaultId = vaultId,
-                toDelete = deletedPaths,
-                prepared = prepared,
-                pathIndex = pathIndex,
-                reconcileLinks = shouldReconcileLinks,
-            )
-            cachedPathsByVault[vaultId] = diskAllPaths.toMutableSet()
-
-            IndexSyncReport(
-                indexedCount = prepared.size,
-                deletedCount = deletedPaths.size,
-                unchangedCount = unchangedCount,
-                relinkedCount = relinkedCount,
-            )
         }
 
     suspend fun indexSingleFile(
@@ -137,7 +141,7 @@ class VaultIndexer(
         }
 
         val content = knownContent ?: storage.readTextOrNull(vaultRoot, path)
-            ?: return@withVaultLock IndexSyncReport()
+        ?: return@withVaultLock IndexSyncReport()
         val prepared = prepareNoteData(vaultId, entry, content, pathIndex)
         val relinked = commitBatch(
             vaultId = vaultId,

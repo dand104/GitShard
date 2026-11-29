@@ -3,6 +3,7 @@ package io.gitshard.gitshard.git.jgit
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.git.CommitResult
+import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.FileChange
 import io.gitshard.gitshard.git.FileChangeKind
 import io.gitshard.gitshard.git.GitAuthor
@@ -178,6 +179,7 @@ class JGitClient(
         author: GitAuthor,
     ): CommitResult = withRepoLock(repoDir) {
         openGit(repoDir).use { git ->
+            JGitConfig.ensureInternalExcludes(git.repository)
             val beforeStatus = git.status().call()
             if (beforeStatus.conflicting.isNotEmpty()) {
                 val paths = beforeStatus.conflicting.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
@@ -219,128 +221,38 @@ class JGitClient(
         }
     }
 
+    override suspend fun fetch(
+        repoDir: File,
+        credentials: GitCredentials,
+    ): FetchResult = withRepoLock(repoDir) {
+        openGit(repoDir).use { git ->
+            fetchLocked(git, credentials)
+        }
+    }
+
+    override suspend fun mergeFetched(
+        repoDir: File,
+        author: GitAuthor,
+    ): PullResult = withRepoLock(repoDir) {
+        openGit(repoDir).use { git ->
+            mergeFetchedLocked(git, author)
+        }
+    }
+
     override suspend fun pull(
         repoDir: File,
         credentials: GitCredentials,
         author: GitAuthor,
     ): PullResult = withRepoLock(repoDir) {
         openGit(repoDir).use { git ->
-            val repo = git.repository
-            when (repo.repositoryState) {
-                RepositoryState.MERGING -> {
-                    val conflictPaths = git.status().call().conflicting
-                        .mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
-                    return@withRepoLock PullResult.Conflicts(conflictPaths)
-                }
-                RepositoryState.MERGING_RESOLVED -> {
-                    return@withRepoLock PullResult.Failed(
-                        message = "Merge conflicts are resolved; commit before pulling",
-                    )
-                }
-                else -> Unit
-            }
-
-            val fullBranch = repo.fullBranch
-                ?: return@withRepoLock PullResult.Failed("Repository has no HEAD")
-            if (!fullBranch.startsWith(Constants.R_HEADS)) {
-                return@withRepoLock PullResult.Failed("Cannot pull on detached HEAD")
-            }
-
-            val branchName = Repository.shortenRefName(fullBranch)
-            val branchConfig = BranchConfig(repo.config, branchName)
-            val remoteName = resolveRemoteName(git, branchName)
-                ?: return@withRepoLock PullResult.NoRemote
-
-            try {
-                git.fetch()
-                    .setRemote(remoteName)
-                    .applyTransportConfig(credentials)
-                    .call()
-            } catch (_: RefNotAdvertisedException) {
-                return@withRepoLock PullResult.UpToDate
-            } catch (_: InvalidConfigurationException) {
-                return@withRepoLock PullResult.NoRemote
-            }
-
-            val trackingRefName = branchConfig.trackingBranch?.takeIf { it.isNotBlank() }
-                ?: "${Constants.R_REMOTES}$remoteName/$branchName"
-            val trackingRef = repo.exactRef(trackingRefName)
-                ?: return@withRepoLock PullResult.UpToDate
-
-            val oldHeadId = repo.resolve(Constants.HEAD)
-            if (oldHeadId == null) {
-                return@withRepoLock fastForwardUnbornBranch(
-                    repo = repo,
-                    fullBranch = fullBranch,
-                    targetId = trackingRef.objectId ?: return@withRepoLock PullResult.UpToDate,
+            checkRepoMergeState(git)?.let { return@withRepoLock it }
+            when (val fetched = fetchLocked(git, credentials)) {
+                FetchResult.NoRemote -> PullResult.NoRemote
+                is FetchResult.Failed -> PullResult.Failed(
+                    message = fetched.message,
+                    isRetryable = fetched.isRetryable,
                 )
-            }
-
-            val mergeResult = try {
-                git.merge()
-                    .include(trackingRef)
-                    .setFastForward(MergeCommand.FastForwardMode.FF)
-                    .setCommit(false)
-                    .call()
-            } catch (e: CheckoutConflictException) {
-                val paths = e.conflictingPaths.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
-                return@withRepoLock PullResult.Failed(
-                    message = e.message ?: "Local changes would be overwritten by pull",
-                    conflictingPaths = paths,
-                    isRetryable = true,
-                )
-            }
-
-            when (mergeResult.mergeStatus) {
-                MergeResult.MergeStatus.ALREADY_UP_TO_DATE -> PullResult.UpToDate
-
-                MergeResult.MergeStatus.FAST_FORWARD,
-                MergeResult.MergeStatus.FAST_FORWARD_SQUASHED,
-                MergeResult.MergeStatus.MERGED,
-                    -> {
-                    val newHeadId = repo.resolve(Constants.HEAD)
-                    PullResult.Merged(
-                        changedPaths = diffPathsInternal(repo, oldHeadId, newHeadId),
-                        fromCommit = oldHeadId?.name,
-                        toCommit = newHeadId?.name,
-                    )
-                }
-
-                MergeResult.MergeStatus.MERGED_NOT_COMMITTED -> {
-                    val ident = PersonIdent(author.name, author.email)
-                    val mergeMessage = repo.readMergeCommitMsg()
-                        ?.takeIf { it.isNotBlank() }
-                        ?: "Merge '$trackingRefName' into $branchName"
-                    val commit = git.commit()
-                        .setMessage(mergeMessage)
-                        .setAuthor(ident)
-                        .setCommitter(ident)
-                        .setSign(false)
-                        .call()
-                    PullResult.Merged(
-                        changedPaths = diffPathsInternal(repo, oldHeadId, commit.id),
-                        fromCommit = oldHeadId?.name,
-                        toCommit = commit.id.name,
-                    )
-                }
-
-                MergeResult.MergeStatus.CONFLICTING -> {
-                    val conflictPaths = LinkedHashSet<VaultPath>().apply {
-                        mergeResult.conflicts?.keys?.mapNotNullTo(this, VaultPath::ofOrNull)
-                        git.status().call().conflicting.mapNotNullTo(this, VaultPath::ofOrNull)
-                    }
-                    PullResult.Conflicts(conflictPaths)
-                }
-
-                else -> {
-                    val checkoutConflicts = mergeResult.checkoutConflicts
-                        ?.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
-                        .orEmpty()
-                    PullResult.Failed(
-                        message = mergeResult.mergeStatus?.toString() ?: "Pull failed",
-                        conflictingPaths = checkoutConflicts,
-                    )
-                }
+                FetchResult.Fetched -> mergeFetchedLocked(git, author)
             }
         }
     }
@@ -481,6 +393,143 @@ class JGitClient(
         }
 
     private fun openGit(repoDir: File): Git = Git.open(repoDir)
+
+    private fun fetchLocked(
+        git: Git,
+        credentials: GitCredentials,
+    ): FetchResult {
+        val repo = git.repository
+        val fullBranch = repo.fullBranch
+            ?: return FetchResult.Failed("Repository has no HEAD")
+        if (!fullBranch.startsWith(Constants.R_HEADS)) {
+            return FetchResult.Failed("Cannot pull on detached HEAD")
+        }
+
+        val branchName = Repository.shortenRefName(fullBranch)
+        val remoteName = resolveRemoteName(git, branchName)
+            ?: return FetchResult.NoRemote
+
+        return try {
+            git.fetch()
+                .setRemote(remoteName)
+                .applyTransportConfig(credentials)
+                .call()
+            FetchResult.Fetched
+        } catch (_: RefNotAdvertisedException) {
+            FetchResult.Fetched
+        } catch (_: InvalidConfigurationException) {
+            FetchResult.NoRemote
+        }
+    }
+
+    private fun mergeFetchedLocked(
+        git: Git,
+        author: GitAuthor,
+    ): PullResult {
+        checkRepoMergeState(git)?.let { return it }
+        val repo = git.repository
+
+        val fullBranch = repo.fullBranch
+            ?: return PullResult.Failed("Repository has no HEAD")
+        if (!fullBranch.startsWith(Constants.R_HEADS)) {
+            return PullResult.Failed("Cannot pull on detached HEAD")
+        }
+
+        val branchName = Repository.shortenRefName(fullBranch)
+        val branchConfig = BranchConfig(repo.config, branchName)
+        val remoteName = resolveRemoteName(git, branchName)
+            ?: return PullResult.NoRemote
+
+        val trackingRefName = branchConfig.trackingBranch?.takeIf { it.isNotBlank() }
+            ?: "${Constants.R_REMOTES}$remoteName/$branchName"
+        val trackingRef = repo.exactRef(trackingRefName)
+            ?: return PullResult.UpToDate
+
+        val oldHeadId = repo.resolve(Constants.HEAD) ?: return fastForwardUnbornBranch(
+            repo = repo,
+            fullBranch = fullBranch,
+            targetId = trackingRef.objectId ?: return PullResult.UpToDate,
+        )
+
+        val mergeResult = try {
+            git.merge()
+                .include(trackingRef)
+                .setFastForward(MergeCommand.FastForwardMode.FF)
+                .setCommit(false)
+                .call()
+        } catch (e: CheckoutConflictException) {
+            val paths = e.conflictingPaths.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
+            return PullResult.Failed(
+                message = e.message ?: "Local changes would be overwritten by pull",
+                conflictingPaths = paths,
+                isRetryable = true,
+            )
+        }
+
+        return when (mergeResult.mergeStatus) {
+            MergeResult.MergeStatus.ALREADY_UP_TO_DATE -> PullResult.UpToDate
+
+            MergeResult.MergeStatus.FAST_FORWARD,
+            MergeResult.MergeStatus.FAST_FORWARD_SQUASHED,
+            MergeResult.MergeStatus.MERGED,
+                -> {
+                val newHeadId = repo.resolve(Constants.HEAD)
+                PullResult.Merged(
+                    changedPaths = diffPathsInternal(repo, oldHeadId, newHeadId),
+                    fromCommit = oldHeadId.name,
+                    toCommit = newHeadId?.name,
+                )
+            }
+
+            MergeResult.MergeStatus.MERGED_NOT_COMMITTED -> {
+                val ident = PersonIdent(author.name, author.email)
+                val mergeMessage = repo.readMergeCommitMsg()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Merge '$trackingRefName' into $branchName"
+                val commit = git.commit()
+                    .setMessage(mergeMessage)
+                    .setAuthor(ident)
+                    .setCommitter(ident)
+                    .setSign(false)
+                    .call()
+                PullResult.Merged(
+                    changedPaths = diffPathsInternal(repo, oldHeadId, commit.id),
+                    fromCommit = oldHeadId.name,
+                    toCommit = commit.id.name,
+                )
+            }
+
+            MergeResult.MergeStatus.CONFLICTING -> {
+                val conflictPaths = LinkedHashSet<VaultPath>().apply {
+                    mergeResult.conflicts?.keys?.mapNotNullTo(this, VaultPath::ofOrNull)
+                    git.status().call().conflicting.mapNotNullTo(this, VaultPath::ofOrNull)
+                }
+                PullResult.Conflicts(conflictPaths)
+            }
+
+            else -> {
+                val checkoutConflicts = mergeResult.checkoutConflicts
+                    ?.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
+                    .orEmpty()
+                PullResult.Failed(
+                    message = mergeResult.mergeStatus?.toString() ?: "Pull failed",
+                    conflictingPaths = checkoutConflicts,
+                )
+            }
+        }
+    }
+
+    private fun checkRepoMergeState(git: Git): PullResult? = when (git.repository.repositoryState) {
+        RepositoryState.MERGING -> {
+            val conflictPaths = git.status().call().conflicting
+                .mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
+            PullResult.Conflicts(conflictPaths)
+        }
+        RepositoryState.MERGING_RESOLVED -> PullResult.Failed(
+            message = "Merge conflicts are resolved; commit before pulling",
+        )
+        else -> null
+    }
 
     private fun resolveRemoteName(git: Git, branchName: String?): String? {
         if (!branchName.isNullOrBlank()) {

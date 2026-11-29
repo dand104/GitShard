@@ -114,6 +114,17 @@ sealed interface CommitResult {
     ) : CommitResult
 }
 
+sealed interface FetchResult {
+    data object Fetched : FetchResult
+
+    data object NoRemote : FetchResult
+
+    data class Failed(
+        val message: String,
+        val isRetryable: Boolean = false,
+    ) : FetchResult
+}
+
 sealed interface PullResult {
     data object UpToDate : PullResult
 

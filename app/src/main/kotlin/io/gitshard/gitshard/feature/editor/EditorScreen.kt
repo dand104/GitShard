@@ -1,24 +1,39 @@
 package io.gitshard.gitshard.feature.editor
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
@@ -26,17 +41,26 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -56,6 +80,9 @@ fun EditorScreen(
     onBack: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showCompareDialog by rememberSaveable { mutableStateOf(false) }
+
     val sharedScope = LocalSharedTransitionScope.current
     val animatedScope = LocalNavAnimatedContentScope.current
     val boundsSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Rect>()
@@ -66,6 +93,22 @@ fun EditorScreen(
 
     DisposableEffect(viewModel) {
         onDispose { viewModel.flushSave() }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                EditorEvent.ReloadedFromSync -> snackbarHostState.showSnackbar("Updated from remote")
+                EditorEvent.Close -> onBack()
+            }
+        }
+    }
+
+    val modifiedConflict = state.externalChange as? ExternalFileChange.ModifiedOnDisk
+    LaunchedEffect(modifiedConflict == null) {
+        if (modifiedConflict == null) {
+            showCompareDialog = false
+        }
     }
 
     with(sharedScope) {
@@ -84,6 +127,14 @@ fun EditorScreen(
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                            .padding(bottom = 76.dp),
+                    )
+                },
                 topBar = {
                     TopAppBar(
                         navigationIcon = {
@@ -118,6 +169,7 @@ fun EditorScreen(
                         actions = {
                             SaveStateLabel(
                                 saveState = state.saveState,
+                                hasExternalConflict = state.externalChange != null,
                                 onRetry = viewModel::retrySave,
                                 modifier = Modifier.padding(end = 12.dp),
                             )
@@ -151,44 +203,68 @@ fun EditorScreen(
                         }
 
                         else -> {
-                            val fontSize = state.fontSizeSp.sp
-                            val textStyle = TextStyle(
-                                color = MaterialTheme.colorScheme.onSurface,
-                                fontSize = fontSize,
-                                lineHeight = (state.fontSizeSp * 1.55f).sp,
-                                fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
-                            )
-
-                            BasicTextField(
-                                state = viewModel.textFieldState,
-                                textStyle = textStyle,
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                lineLimits = TextFieldLineLimits.MultiLine(),
-                                scrollState = rememberScrollState(),
-                                decorator = { innerTextField ->
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(
-                                                start = 20.dp,
-                                                end = 20.dp,
-                                                top = 8.dp,
-                                                bottom = 88.dp,
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                AnimatedVisibility(
+                                    visible = state.externalChange != null,
+                                    enter = fadeIn() + expandVertically(),
+                                    exit = fadeOut() + shrinkVertically(),
+                                ) {
+                                    state.externalChange?.let { change ->
+                                        ExternalChangeBanner(
+                                            change = change,
+                                            onCompare = { showCompareDialog = true },
+                                            onReload = viewModel::resolveUseDiskVersion,
+                                            onKeepLocal = viewModel::resolveKeepLocalVersion,
+                                            onDiscard = viewModel::discardAndClose,
+                                            modifier = Modifier.padding(
+                                                horizontal = 16.dp,
+                                                vertical = 8.dp,
                                             ),
-                                    ) {
-                                        if (viewModel.textFieldState.text.isEmpty()) {
-                                            Text(
-                                                text = "Start writing…",
-                                                style = textStyle.copy(
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                ),
-                                            )
-                                        }
-                                        innerTextField()
+                                        )
                                     }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                                }
+
+                                val fontSize = state.fontSizeSp.sp
+                                val textStyle = TextStyle(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontSize = fontSize,
+                                    lineHeight = (state.fontSizeSp * 1.55f).sp,
+                                    fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
+                                )
+
+                                BasicTextField(
+                                    state = viewModel.textFieldState,
+                                    textStyle = textStyle,
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    lineLimits = TextFieldLineLimits.MultiLine(),
+                                    scrollState = rememberScrollState(),
+                                    decorator = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(
+                                                    start = 20.dp,
+                                                    end = 20.dp,
+                                                    top = 8.dp,
+                                                    bottom = 88.dp,
+                                                ),
+                                        ) {
+                                            if (viewModel.textFieldState.text.isEmpty()) {
+                                                Text(
+                                                    text = "Start writing…",
+                                                    style = textStyle.copy(
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                    ),
+                                                )
+                                            }
+                                            innerTextField()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
+                            }
 
                             val undoState = viewModel.textFieldState.undoState
                             HorizontalFloatingToolbar(
@@ -254,23 +330,238 @@ fun EditorScreen(
             }
         }
     }
+
+    if (showCompareDialog && modifiedConflict != null) {
+        ExternalConflictCompareDialog(
+            localText = viewModel.textFieldState.text.toString(),
+            diskText = modifiedConflict.diskContent,
+            hasGitConflictMarkers = modifiedConflict.hasGitConflictMarkers,
+            onDismiss = { showCompareDialog = false },
+            onUseDisk = {
+                showCompareDialog = false
+                viewModel.resolveUseDiskVersion()
+            },
+            onKeepLocal = {
+                showCompareDialog = false
+                viewModel.resolveKeepLocalVersion()
+            },
+        )
+    }
+}
+
+@Composable
+private fun ExternalChangeBanner(
+    change: ExternalFileChange,
+    onCompare: () -> Unit,
+    onReload: () -> Unit,
+    onKeepLocal: () -> Unit,
+    onDiscard: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = GitShardIcons.Warning,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = when (change) {
+                        is ExternalFileChange.ModifiedOnDisk -> if (change.hasGitConflictMarkers) {
+                            "Sync produced a merge conflict. Autosave is paused."
+                        } else {
+                            "Note changed during sync. Autosave is paused."
+                        }
+                        ExternalFileChange.DeletedOnDisk ->
+                            "Note was removed during sync. Autosave is paused."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                when (change) {
+                    is ExternalFileChange.ModifiedOnDisk -> {
+                        TextButton(onClick = onCompare) {
+                            Text("Compare", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        TextButton(onClick = onReload) {
+                            Text("Reload", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        TextButton(onClick = onKeepLocal) {
+                            Text("Overwrite", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                    }
+
+                    ExternalFileChange.DeletedOnDisk -> {
+                        TextButton(onClick = onDiscard) {
+                            Text("Discard", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        TextButton(onClick = onKeepLocal) {
+                            Text("Restore", color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExternalConflictCompareDialog(
+    localText: String,
+    diskText: String,
+    hasGitConflictMarkers: Boolean,
+    onDismiss: () -> Unit,
+    onUseDisk: () -> Unit,
+    onKeepLocal: () -> Unit,
+) {
+    val diskLines = remember(diskText) { previewLines(diskText) }
+    val localLines = remember(localText) { previewLines(localText) }
+    val codeStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+    val blockColor = MaterialTheme.colorScheme.surfaceContainerHigh
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Compare versions") },
+        text = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+            ) {
+                item(key = "disk_header") {
+                    Text(
+                        text = if (hasGitConflictMarkers) {
+                            "On disk (with conflict markers)"
+                        } else {
+                            "Synced version on disk"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+                itemsIndexed(
+                    items = diskLines,
+                    key = { index, _ -> "disk_$index" },
+                ) { index, line ->
+                    VersionPreviewLine(
+                        line = line,
+                        index = index,
+                        totalLines = diskLines.size,
+                        style = codeStyle,
+                        containerColor = blockColor,
+                    )
+                }
+                item(key = "local_header") {
+                    Text(
+                        text = "Your unsaved edits",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                    )
+                }
+                itemsIndexed(
+                    items = localLines,
+                    key = { index, _ -> "local_$index" },
+                ) { index, line ->
+                    VersionPreviewLine(
+                        line = line,
+                        index = index,
+                        totalLines = localLines.size,
+                        style = codeStyle,
+                        containerColor = blockColor,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onUseDisk) {
+                Text("Reload disk")
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onKeepLocal) {
+                    Text("Keep mine")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun VersionPreviewLine(
+    line: String,
+    index: Int,
+    totalLines: Int,
+    style: TextStyle,
+    containerColor: androidx.compose.ui.graphics.Color,
+) {
+    val shape = when {
+        totalLines == 1 -> RoundedCornerShape(12.dp)
+        index == 0 -> RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)
+        index == totalLines - 1 -> RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+        else -> RectangleShape
+    }
+    val topPadding = if (index == 0) 10.dp else 1.dp
+    val bottomPadding = if (index == totalLines - 1) 10.dp else 1.dp
+    Text(
+        text = line,
+        style = style,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(containerColor, shape)
+            .padding(start = 12.dp, end = 12.dp, top = topPadding, bottom = bottomPadding),
+    )
+}
+
+private const val MAX_PREVIEW_LINE_CHARS = 500
+
+private fun previewLines(text: String): List<String> {
+    if (text.isEmpty()) return listOf("(empty)")
+    return text.split('\n').map { raw ->
+        val line = raw.trimEnd('\r')
+        when {
+            line.isEmpty() -> " "
+            line.length > MAX_PREVIEW_LINE_CHARS -> line.take(MAX_PREVIEW_LINE_CHARS) + "…"
+            else -> line
+        }
+    }
 }
 
 @Composable
 private fun SaveStateLabel(
     saveState: EditorSaveState,
+    hasExternalConflict: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val (label, color) = when (saveState) {
-        EditorSaveState.SAVING -> "Saving…" to MaterialTheme.colorScheme.onSurfaceVariant
-        EditorSaveState.ERROR -> "Retry save" to MaterialTheme.colorScheme.error
-        EditorSaveState.DIRTY -> "Editing" to MaterialTheme.colorScheme.onSurfaceVariant
-        EditorSaveState.IDLE,
-        EditorSaveState.SAVED,
-            -> return
+    val (label, color) = when {
+        hasExternalConflict -> "Conflict" to MaterialTheme.colorScheme.error
+        saveState == EditorSaveState.SAVING -> "Saving…" to MaterialTheme.colorScheme.onSurfaceVariant
+        saveState == EditorSaveState.ERROR -> "Retry save" to MaterialTheme.colorScheme.error
+        saveState == EditorSaveState.DIRTY -> "Editing" to MaterialTheme.colorScheme.onSurfaceVariant
+        else -> return
     }
-    val labelModifier = if (saveState == EditorSaveState.ERROR) {
+    val labelModifier = if (!hasExternalConflict && saveState == EditorSaveState.ERROR) {
         modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onRetry)

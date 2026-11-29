@@ -8,6 +8,7 @@ import io.gitshard.gitshard.data.prefs.CredentialsStore
 import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.git.CommitResult
+import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.GitAuthor
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.GitCommit
@@ -147,6 +148,8 @@ class VaultSetupViewModelTest {
                 targetDir.mkdirs()
                 File(targetDir, "partial.tmp").writeText("partial")
             }
+            override suspend fun fetch(repoDir: File, credentials: GitCredentials) = FetchResult.NoRemote
+            override suspend fun mergeFetched(repoDir: File, author: GitAuthor) = PullResult.UpToDate
             override suspend fun isGitRepository(dir: File): Boolean = true
             override suspend fun status(repoDir: File): GitStatusSnapshot =
                 GitStatusSnapshot("main", GitRepoState.CLEAN, emptyList(), emptySet())

@@ -12,6 +12,10 @@ import java.nio.file.StandardOpenOption
 
 object AtomicFileWriter {
 
+    const val TEMP_FILE_PREFIX = ".gitshard-"
+    const val TEMP_FILE_SUFFIX = ".tmp"
+    const val TEMP_FILE_GLOB = "$TEMP_FILE_PREFIX*$TEMP_FILE_SUFFIX"
+
     fun writeText(target: File, content: String, charset: Charset = Charsets.UTF_8) {
         writeBytes(target.toPath(), content.toByteArray(charset))
     }
@@ -31,7 +35,7 @@ object AtomicFileWriter {
         }
         Files.createDirectories(parent)
 
-        val tempFile = Files.createTempFile(parent, ".gitshard-", ".tmp")
+        val tempFile = Files.createTempFile(parent, TEMP_FILE_PREFIX, TEMP_FILE_SUFFIX)
         var moved = false
         try {
             FileChannel.open(

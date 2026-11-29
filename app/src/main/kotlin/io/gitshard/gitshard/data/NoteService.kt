@@ -1,5 +1,6 @@
 package io.gitshard.gitshard.data
 
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.prefs.NewFileLocation
 import io.gitshard.gitshard.data.prefs.NoteConfigStore
@@ -9,46 +10,124 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.markdown.TaskLineMutator
 import io.gitshard.gitshard.markdown.TaskMutationResult
 import io.gitshard.gitshard.markdown.TemplateExpander
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.time.Clock
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZonedDateTime
-import java.util.concurrent.ConcurrentHashMap
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 data class DailyNoteResult(
     val path: VaultPath,
     val created: Boolean,
 )
 
-class NoteService(
+sealed interface SaveNoteResult {
+    data class Saved(val entry: VaultFileEntry) : SaveNoteResult
+    data class Conflict(val diskContent: String) : SaveNoteResult
+    data object DeletedExternally : SaveNoteResult
+}
+
+class NoteService internal constructor(
     private val vaultRegistry: VaultRegistryStore,
     private val storage: VaultStorage,
-    private val indexer: VaultIndexer,
+    private val indexSingleFile: suspend (vaultId: String, vaultRoot: File, path: VaultPath, knownContent: String?) -> Unit,
+    private val reindexPaths: suspend (vaultId: String, vaultRoot: File, paths: Collection<VaultPath>) -> Unit,
     private val config: NoteConfigStore,
+    private val lockManager: VaultLockManager = VaultLockManager(),
     private val templateExpander: TemplateExpander = TemplateExpander(),
     private val clock: Clock = Clock.systemDefaultZone(),
     private val onVaultMutated: (vaultId: String) -> Unit = {},
 ) {
-    private val noteLocks = ConcurrentHashMap<String, Mutex>()
+    constructor(
+        vaultRegistry: VaultRegistryStore,
+        storage: VaultStorage,
+        indexer: VaultIndexer,
+        config: NoteConfigStore,
+        lockManager: VaultLockManager = VaultLockManager(),
+        templateExpander: TemplateExpander = TemplateExpander(),
+        clock: Clock = Clock.systemDefaultZone(),
+        onVaultMutated: (vaultId: String) -> Unit = {},
+    ) : this(
+        vaultRegistry = vaultRegistry,
+        storage = storage,
+        indexSingleFile = { id, root, path, content ->
+            indexer.indexSingleFile(id, root, path, knownContent = content)
+        },
+        reindexPaths = { id, root, paths ->
+            indexer.reindexPaths(id, root, paths)
+        },
+        config = config,
+        lockManager = lockManager,
+        templateExpander = templateExpander,
+        clock = clock,
+        onVaultMutated = onVaultMutated,
+    )
 
-    suspend fun readNote(vaultId: String, path: VaultPath): String {
-        val vault = requireVault(vaultId)
-        return storage.readText(vault.rootDir, path)
-    }
+    suspend fun readNote(vaultId: String, path: VaultPath): String =
+        lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            storage.readText(vault.rootDir, path)
+        }
+
+    suspend fun readNoteOrNull(vaultId: String, path: VaultPath): String? =
+        lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            storage.readTextOrNull(vault.rootDir, path)
+        }
 
     suspend fun saveNote(
         vaultId: String,
         path: VaultPath,
         content: String,
-    ): VaultFileEntry = withNoteLock(vaultId, path) {
-        val vault = requireVault(vaultId)
-        val entry = storage.writeText(vault.rootDir, path, content)
-        indexer.indexSingleFile(vaultId, vault.rootDir, path, knownContent = content)
+    ): VaultFileEntry {
+        val entry = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            saveNoteLocked(vaultId, vault, path, content)
+        }
         onVaultMutated(vaultId)
-        entry
+        return entry
+    }
+
+    suspend fun saveNoteGuarded(
+        vaultId: String,
+        path: VaultPath,
+        content: String,
+        expectedBaseContent: String?,
+    ): SaveNoteResult {
+        val result = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            if (expectedBaseContent != null) {
+                val diskContent = storage.readTextOrNull(vault.rootDir, path)
+                    ?: return@withWorkTreeLock SaveNoteResult.DeletedExternally
+                if (diskContent != expectedBaseContent) {
+                    return@withWorkTreeLock SaveNoteResult.Conflict(diskContent)
+                }
+            }
+            SaveNoteResult.Saved(saveNoteLocked(vaultId, vault, path, content))
+        }
+        if (result is SaveNoteResult.Saved) {
+            onVaultMutated(vaultId)
+        }
+        return result
+    }
+
+    suspend fun saveConflictCopy(
+        vaultId: String,
+        originalPath: VaultPath,
+        content: String,
+    ): VaultPath {
+        val stamp = CONFLICT_TIME_FORMAT.format(ZonedDateTime.now(clock))
+        val baseName = "${originalPath.nameWithoutExtension} (conflict $stamp)"
+        val copyPath = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val path = allocateUniqueMarkdownPath(vault.rootDir, originalPath.parent, baseName)
+            saveNoteLocked(vaultId, vault, path, content)
+            path
+        }
+        onVaultMutated(vaultId)
+        return copyPath
     }
 
     suspend fun createNote(
@@ -58,29 +137,33 @@ class NoteService(
         templatePath: VaultPath? = null,
         initialContent: String? = null,
     ): VaultPath {
-        val vault = requireVault(vaultId)
-        val targetFolder = folder ?: resolveDefaultNewNoteFolder(vault.rootDir)
-        val safeBaseName = sanitizeFileName(title)
-        val path = allocateUniqueMarkdownPath(vault.rootDir, targetFolder, safeBaseName)
+        val createdPath = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val targetFolder = folder ?: resolveDefaultNewNoteFolder(vault.rootDir)
+            val safeBaseName = sanitizeFileName(title)
+            val path = allocateUniqueMarkdownPath(vault.rootDir, targetFolder, safeBaseName)
 
-        val content = when {
-            initialContent != null -> initialContent
-            templatePath != null -> {
-                val rawTemplate = storage.readTextOrNull(vault.rootDir, templatePath).orEmpty()
-                val templatesCfg = config.readTemplatesConfig(vault.rootDir)
-                templateExpander.expand(
-                    template = rawTemplate,
-                    title = path.nameWithoutExtension,
-                    defaultDateFormat = templatesCfg.dateFormat,
-                    defaultTimeFormat = templatesCfg.timeFormat,
-                    now = ZonedDateTime.now(clock),
-                )
+            val content = when {
+                initialContent != null -> initialContent
+                templatePath != null -> {
+                    val rawTemplate = storage.readTextOrNull(vault.rootDir, templatePath).orEmpty()
+                    val templatesCfg = config.readTemplatesConfig(vault.rootDir)
+                    templateExpander.expand(
+                        template = rawTemplate,
+                        title = path.nameWithoutExtension,
+                        defaultDateFormat = templatesCfg.dateFormat,
+                        defaultTimeFormat = templatesCfg.timeFormat,
+                        now = ZonedDateTime.now(clock),
+                    )
+                }
+                else -> ""
             }
-            else -> ""
-        }
 
-        saveNote(vaultId, path, content)
-        return path
+            saveNoteLocked(vaultId, vault, path, content)
+            path
+        }
+        onVaultMutated(vaultId)
+        return createdPath
     }
 
     suspend fun toggleTask(
@@ -88,16 +171,20 @@ class NoteService(
         path: VaultPath,
         lineNumber: Int,
         targetStatus: Char? = null,
-    ): TaskMutationResult = withNoteLock(vaultId, path) {
-        val vault = requireVault(vaultId)
-        val current = storage.readText(vault.rootDir, path)
-        val result = TaskLineMutator.toggleTask(current, lineNumber, targetStatus)
+    ): TaskMutationResult {
+        val result = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val current = storage.readText(vault.rootDir, path)
+            val mutation = TaskLineMutator.toggleTask(current, lineNumber, targetStatus)
+            if (mutation is TaskMutationResult.Updated) {
+                saveNoteLocked(vaultId, vault, path, mutation.content)
+            }
+            mutation
+        }
         if (result is TaskMutationResult.Updated) {
-            storage.writeText(vault.rootDir, path, result.content)
-            indexer.indexSingleFile(vaultId, vault.rootDir, path, knownContent = result.content)
             onVaultMutated(vaultId)
         }
-        result
+        return result
     }
 
     suspend fun renameNote(
@@ -106,54 +193,57 @@ class NoteService(
         to: VaultPath,
     ) {
         if (from == to) return
-        val first = minOf(from, to)
-        val second = maxOf(from, to)
-        withNoteLock(vaultId, first) {
-            withNoteLock(vaultId, second) {
-                val vault = requireVault(vaultId)
-                storage.rename(vault.rootDir, from, to)
-                indexer.reindexPaths(vaultId, vault.rootDir, listOf(from, to))
-                onVaultMutated(vaultId)
-            }
+        lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            storage.rename(vault.rootDir, from, to)
+            lockManager.markMutated(vaultId)
+            reindexPaths(vaultId, vault.rootDir, listOf(from, to))
         }
+        onVaultMutated(vaultId)
     }
 
     suspend fun deleteNote(
         vaultId: String,
         path: VaultPath,
-    ): Boolean = withNoteLock(vaultId, path) {
-        val vault = requireVault(vaultId)
-        val deleted = storage.delete(vault.rootDir, path)
-        indexer.reindexPaths(vaultId, vault.rootDir, listOf(path))
+    ): Boolean {
+        val deleted = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val removed = storage.delete(vault.rootDir, path)
+            if (removed) {
+                lockManager.markMutated(vaultId)
+            }
+            reindexPaths(vaultId, vault.rootDir, listOf(path))
+            removed
+        }
         if (deleted) {
             onVaultMutated(vaultId)
         }
-        deleted
+        return deleted
     }
 
     suspend fun openOrCreateDailyNote(
         vaultId: String,
         date: LocalDate = LocalDate.now(clock),
     ): DailyNoteResult {
-        val vault = requireVault(vaultId)
-        val dailyConfig = config.readDailyNotesConfig(vault.rootDir)
-        val templatesConfig = config.readTemplatesConfig(vault.rootDir)
-        val moment = ZonedDateTime.of(date, LocalTime.now(clock), clock.zone)
+        val result = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val dailyConfig = config.readDailyNotesConfig(vault.rootDir)
+            val templatesConfig = config.readTemplatesConfig(vault.rootDir)
+            val moment = ZonedDateTime.of(date, LocalTime.now(clock), clock.zone)
 
-        val formattedName = templateExpander.expand(
-            template = "{{date:${dailyConfig.format}}}",
-            title = "",
-            now = moment,
-        )
-        val dailyPath = buildDailyNotePath(
-            folder = dailyConfig.folder,
-            formattedName = formattedName,
-            fallbackDate = date,
-        )
+            val formattedName = templateExpander.expand(
+                template = "{{date:${dailyConfig.format}}}",
+                title = "",
+                now = moment,
+            )
+            val dailyPath = buildDailyNotePath(
+                folder = dailyConfig.folder,
+                formattedName = formattedName,
+                fallbackDate = date,
+            )
 
-        return withNoteLock(vaultId, dailyPath) {
             if (storage.exists(vault.rootDir, dailyPath)) {
-                return@withNoteLock DailyNoteResult(path = dailyPath, created = false)
+                return@withWorkTreeLock DailyNoteResult(path = dailyPath, created = false)
             }
             val rawTemplate = loadDailyTemplate(vault.rootDir, dailyConfig.template, templatesConfig)
             val expanded = if (rawTemplate.isEmpty()) {
@@ -167,11 +257,25 @@ class NoteService(
                     now = moment,
                 )
             }
-            storage.writeText(vault.rootDir, dailyPath, expanded)
-            indexer.indexSingleFile(vaultId, vault.rootDir, dailyPath, knownContent = expanded)
-            onVaultMutated(vaultId)
+            saveNoteLocked(vaultId, vault, dailyPath, expanded)
             DailyNoteResult(path = dailyPath, created = true)
         }
+        if (result.created) {
+            onVaultMutated(vaultId)
+        }
+        return result
+    }
+
+    private suspend fun saveNoteLocked(
+        vaultId: String,
+        vault: VaultConfig,
+        path: VaultPath,
+        content: String,
+    ): VaultFileEntry {
+        val entry = storage.writeText(vault.rootDir, path, content)
+        lockManager.markMutated(vaultId)
+        indexSingleFile(vaultId, vault.rootDir, path, content)
+        return entry
     }
 
     private suspend fun resolveDefaultNewNoteFolder(vaultRoot: File): VaultPath? {
@@ -273,17 +377,9 @@ class NoteService(
         vaultRegistry.getVault(vaultId)
             ?: throw IllegalStateException("Vault '$vaultId' is not registered")
 
-    private suspend fun <T> withNoteLock(
-        vaultId: String,
-        path: VaultPath,
-        block: suspend () -> T,
-    ): T {
-        val mutex = noteLocks.computeIfAbsent("$vaultId:${path.value}") { Mutex() }
-        return mutex.withLock { block() }
-    }
-
     private companion object {
         val ILLEGAL_FILENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
         val MULTI_SPACE = Regex("""\s+""")
+        val CONFLICT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm", Locale.US)
     }
 }

@@ -3,6 +3,7 @@ package io.gitshard.gitshard
 import android.content.Context
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.KeystoreCipher
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
 import io.gitshard.gitshard.data.VaultIndexer
@@ -61,9 +62,11 @@ class AppContainer(context: Context) {
 
     val database: VaultDatabase = VaultDatabase.create(appContext)
     val vaultStorage: VaultStorage = VaultStorage(dispatchers)
+    val vaultLockManager: VaultLockManager = VaultLockManager()
     val vaultIndexer: VaultIndexer = VaultIndexer(
         database = database,
         storage = vaultStorage,
+        lockManager = vaultLockManager,
         dispatchers = dispatchers,
     )
 
@@ -76,6 +79,7 @@ class AppContainer(context: Context) {
         gitClient = gitClient,
         indexer = vaultIndexer,
         scope = appScope,
+        lockManager = vaultLockManager,
         dispatchers = dispatchers,
     )
 
@@ -84,6 +88,7 @@ class AppContainer(context: Context) {
         storage = vaultStorage,
         indexer = vaultIndexer,
         config = noteConfigStore,
+        lockManager = vaultLockManager,
         onVaultMutated = { vaultId -> syncCoordinator.scheduleDebouncedSync(vaultId) },
     )
 
@@ -114,7 +119,9 @@ class AppContainer(context: Context) {
         vaultId = vaultId,
         notePath = VaultPath.of(notePath),
         noteService = noteService,
+        externalChanges = syncCoordinator.externalChanges,
         appPreferences = appPreferences,
         appScope = appScope,
+        dispatchers = dispatchers,
     )
 }

@@ -25,6 +25,40 @@ class JGitClientTest {
     val isolatedJGit = IsolatedJGitRule()
 
     @Test
+    fun `ignores atomic writer temp files via git info exclude idempotently even on pre-existing repos`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val repoDir = tempFolder.newFolder("exclude-vault")
+
+        // Simulate a repo initialized before GitShard configured .git/info/exclude.
+        Git.init().setDirectory(repoDir).setInitialBranch("main").call().close()
+
+        File(repoDir, ".gitshard-in-flight.tmp").writeText("partial")
+        File(repoDir, "Notes/.gitshard-nested.tmp").apply {
+            parentFile?.mkdirs()
+            writeText("partial nested")
+        }
+        AtomicFileWriter.writeText(File(repoDir, "Notes/Real.md"), "# Real\n")
+
+        val commit1 = client.commitAllIfDirty(repoDir, "Commit real note only")
+        assertTrue(commit1 is CommitResult.Committed)
+
+        assertTrue(client.status(repoDir).isClean)
+        val diff = client.diffPaths(repoDir, fromCommit = null, toCommit = (commit1 as CommitResult.Committed).commitId)
+        assertEquals(setOf(VaultPath.of("Notes/Real.md")), diff)
+
+        // Subsequent commit must not duplicate exclude entries.
+        AtomicFileWriter.writeText(File(repoDir, "Notes/Second.md"), "# Second\n")
+        assertTrue(client.commitAllIfDirty(repoDir, "Second commit") is CommitResult.Committed)
+
+        val excludeLines = File(repoDir, ".git/info/exclude")
+            .readLines()
+            .map { it.trim() }
+            .filter { it == AtomicFileWriter.TEMP_FILE_GLOB }
+        assertEquals(1, excludeLines.size)
+    }
+
+    @Test
     fun `init commit delete and log work end to end`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))

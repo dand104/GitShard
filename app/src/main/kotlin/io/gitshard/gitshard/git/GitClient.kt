@@ -26,6 +26,16 @@ interface GitClient {
         author: GitAuthor = GitAuthor.DEFAULT,
     ): CommitResult
 
+    suspend fun fetch(
+        repoDir: File,
+        credentials: GitCredentials = GitCredentials.None,
+    ): FetchResult
+
+    suspend fun mergeFetched(
+        repoDir: File,
+        author: GitAuthor = GitAuthor.DEFAULT,
+    ): PullResult
+
     suspend fun pull(
         repoDir: File,
         credentials: GitCredentials = GitCredentials.None,
