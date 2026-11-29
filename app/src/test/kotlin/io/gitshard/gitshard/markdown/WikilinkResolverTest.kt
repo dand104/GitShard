@@ -99,4 +99,62 @@ class WikilinkResolverTest {
             WikilinkResolver.resolve(source, imageEmbed, index = index),
         )
     }
+
+    @Test
+    fun `never crashes on traversal dots or invalid characters in unresolved wikilinks`() {
+        val nestedSource = VaultPath.of("Work/Index.md")
+        val rootSource = VaultPath.of("Home.md")
+
+        val badTargets = listOf("..", ".", "foo/..", "../..", "///..///", "bad\u0000name")
+        for (target in badTargets) {
+            assertEquals(
+                "Failed for nested target '$target'",
+                LinkResolution.Unresolved(VaultPath.of("Untitled.md"), "#Sec"),
+                WikilinkResolver.resolve(nestedSource, target, subpath = "#Sec", index = index),
+            )
+            assertEquals(
+                "Failed for root target '$target'",
+                LinkResolution.Unresolved(VaultPath.of("Untitled.md"), null),
+                WikilinkResolver.resolve(rootSource, target, index = index),
+            )
+        }
+
+        assertEquals(
+            LinkResolution.Unresolved(VaultPath.of("Work/Missing.md"), null),
+            WikilinkResolver.resolve(nestedSource, "../../Missing", index = index),
+        )
+        assertEquals(
+            LinkResolution.Unresolved(VaultPath.of("Missing.md"), null),
+            WikilinkResolver.resolve(rootSource, "../Missing", index = index),
+        )
+    }
+
+    @Test
+    fun `resolves uppercase MD extensions by exact path suffix and short name`() {
+        val upperIndex = VaultPathIndex(
+            listOf(
+                VaultPath.of("README.MD"),
+                VaultPath.of("Docs/Guide.MD"),
+                VaultPath.of("Archive/Sub/Specs.Md"),
+            ),
+        )
+        val source = VaultPath.of("Home.md")
+
+        assertEquals(
+            LinkResolution.Resolved(VaultPath.of("README.MD"), null),
+            WikilinkResolver.resolve(source, "/README", index = upperIndex),
+        )
+        assertEquals(
+            LinkResolution.Resolved(VaultPath.of("Docs/Guide.MD"), "#Install"),
+            WikilinkResolver.resolve(source, "Docs/Guide", subpath = "#Install", index = upperIndex),
+        )
+        assertEquals(
+            LinkResolution.Resolved(VaultPath.of("Archive/Sub/Specs.Md"), null),
+            WikilinkResolver.resolve(source, "Sub/Specs", index = upperIndex),
+        )
+        assertEquals(
+            LinkResolution.Resolved(VaultPath.of("Docs/Guide.MD"), null),
+            WikilinkResolver.resolve(source, "Guide", index = upperIndex),
+        )
+    }
 }

@@ -9,6 +9,7 @@ import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
@@ -122,22 +123,40 @@ class VaultStorage(
         if (from == to) {
             return@withContext VaultFileEntry(to, source.lastModified(), source.length())
         }
-        val target = to.resolveIn(vaultRoot)
-        val sameCaseInsensitiveTarget = from.value.equals(to.value, ignoreCase = true)
-        require(!target.exists() || sameCaseInsensitiveTarget) {
+        val sourcePath = source.toPath()
+        val targetCanonical = to.resolveIn(vaultRoot)
+        val targetParent = requireNotNull(targetCanonical.parentFile) {
+            "Target path has no parent directory: ${to.value}"
+        }
+        val targetPath = targetParent.toPath().resolve(to.name)
+        val targetExists = Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS)
+        val samePhysicalFile = targetExists &&
+            Files.exists(targetPath) &&
+            Files.isSameFile(sourcePath, targetPath)
+        require(!targetExists || samePhysicalFile) {
             "Target file already exists: ${to.value}"
         }
-        target.parentFile?.let { Files.createDirectories(it.toPath()) }
+        Files.createDirectories(targetParent.toPath())
 
-        try {
-            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(source.toPath(), target.toPath())
+        val atomicOptions = if (samePhysicalFile) {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE)
         }
+        try {
+            Files.move(sourcePath, targetPath, *atomicOptions)
+        } catch (_: AtomicMoveNotSupportedException) {
+            if (samePhysicalFile) {
+                Files.move(sourcePath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                Files.move(sourcePath, targetPath)
+            }
+        }
+        val moved = targetPath.toFile()
         VaultFileEntry(
             path = to,
-            lastModified = target.lastModified(),
-            fileSize = target.length(),
+            lastModified = moved.lastModified(),
+            fileSize = moved.length(),
         )
     }
 

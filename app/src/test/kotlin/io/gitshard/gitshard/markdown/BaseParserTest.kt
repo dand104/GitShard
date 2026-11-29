@@ -147,4 +147,101 @@ class BaseParserTest {
         assertNull(parsed.tasks[1].dueDate)
         assertEquals(LocalDate.of(2026, 12, 1), parsed.tasks[2].dueDate)
     }
+
+    @Test
+    fun `preserves leading hashes in ATX and Setext heading content`() {
+        val md = """
+            # #kotlin
+            ## ## Section
+            ### C#
+            # ###
+
+            #hashtag heading
+            ================
+
+            Title with trailing #
+            ---------------------
+        """.trimIndent()
+
+        val parsed = parser.parse(md)
+
+        assertEquals("#kotlin", parsed.title)
+        assertEquals(
+            listOf(
+                NoteHeading(1, "#kotlin", lineNumber = 1),
+                NoteHeading(2, "## Section", lineNumber = 2),
+                NoteHeading(3, "C#", lineNumber = 3),
+                NoteHeading(1, "#hashtag heading", lineNumber = 6),
+                NoteHeading(2, "Title with trailing #", lineNumber = 9),
+            ),
+            parsed.headings,
+        )
+    }
+
+    @Test
+    fun `excludes multiline and unclosed obsidian comments from snippet while keeping code-span percent markers`() {
+        val md = """
+            %%
+            Secret line 1
+            ```
+            unclosed fence inside comment
+            Secret line 2
+            %%
+            Visible intro with `%%literal%%` markers.
+            %%
+            Unclosed trailing secret
+        """.trimIndent()
+
+        val parsed = parser.parse(md)
+
+        assertFalse(parsed.snippet.contains("Secret"))
+        assertFalse(parsed.snippet.contains("Unclosed"))
+        assertEquals("Visible intro with %%literal%% markers.", parsed.snippet)
+    }
+
+    @Test
+    fun `does not treat percent markers inside indented code urls html or quoted fences as comments`() {
+        val md = """
+            %% comment before indented code %%
+                val s = "%%"
+
+            See [doc](https://example.com/a%%b) and <https://example.com/c%%d>.
+            <span>%%</span>
+
+            > [!note]
+            > ```
+            > %% inside quoted fence
+            > ```
+
+            # Trailing Heading
+            - [ ] Trailing task #kept-tag
+        """.trimIndent()
+
+        val parsed = parser.parse(md)
+
+        assertEquals("Trailing Heading", parsed.title)
+        assertEquals(listOf(NoteHeading(1, "Trailing Heading", lineNumber = 12)), parsed.headings)
+        assertEquals(setOf("kept-tag"), parsed.tags)
+        assertEquals(1, parsed.tasks.size)
+        assertEquals(13, parsed.tasks[0].lineNumber)
+        assertTrue(parsed.snippet.contains("Trailing Heading"))
+    }
+
+    @Test
+    fun `masks inline comments containing markdown list or backtick syntax without corrupting AST`() {
+        val md = """
+            %% 1. %% Visible line with `code #not-tag` and #real-tag
+            %% - ` %% Another line with `literal`
+            %% [a](b) %% #not-heading
+        """.trimIndent()
+
+        val parsed = parser.parse(md)
+
+        assertTrue(parsed.headings.isEmpty())
+        assertEquals(setOf("real-tag", "not-heading"), parsed.tags)
+        assertEquals(
+            "Visible line with code #not-tag and #real-tag Another line with literal #not-heading",
+            parsed.snippet,
+        )
+    }
 }

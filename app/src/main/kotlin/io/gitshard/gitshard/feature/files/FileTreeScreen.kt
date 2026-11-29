@@ -92,9 +92,43 @@ fun FileTreeScreen(
 
     var showCreateNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showVaultSheet by rememberSaveable { mutableStateOf(false) }
-    var selectedNoteForMenu by remember { mutableStateOf<NoteEntity?>(null) }
-    var noteToRename by remember { mutableStateOf<NoteEntity?>(null) }
-    var noteToDelete by remember { mutableStateOf<NoteEntity?>(null) }
+    var selectedNotePathForMenu by rememberSaveable { mutableStateOf<String?>(null) }
+    var notePathToRename by rememberSaveable { mutableStateOf<String?>(null) }
+    var notePathToDelete by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val selectedNoteForMenu = remember(selectedNotePathForMenu, state.notes) {
+        selectedNotePathForMenu?.let { path -> state.notes.firstOrNull { it.path == path } }
+    }
+    val noteToRename = remember(notePathToRename, state.notes) {
+        notePathToRename?.let { path -> state.notes.firstOrNull { it.path == path } }
+    }
+    val noteToDelete = remember(notePathToDelete, state.notes) {
+        notePathToDelete?.let { path -> state.notes.firstOrNull { it.path == path } }
+    }
+
+    LaunchedEffect(
+        state.isInitialized,
+        state.isIndexing,
+        state.notes,
+        selectedNotePathForMenu,
+        notePathToRename,
+        notePathToDelete,
+    ) {
+        if (!state.isInitialized || state.isIndexing) return@LaunchedEffect
+        if (selectedNotePathForMenu == null && notePathToRename == null && notePathToDelete == null) {
+            return@LaunchedEffect
+        }
+        val visiblePaths = state.notes.mapTo(HashSet(state.notes.size)) { it.path }
+        if (selectedNotePathForMenu != null && selectedNotePathForMenu !in visiblePaths) {
+            selectedNotePathForMenu = null
+        }
+        if (notePathToRename != null && notePathToRename !in visiblePaths) {
+            notePathToRename = null
+        }
+        if (notePathToDelete != null && notePathToDelete !in visiblePaths) {
+            notePathToDelete = null
+        }
+    }
 
     val toolbarExpanded = rememberToolbarExpanded(listState)
 
@@ -243,7 +277,7 @@ fun FileTreeScreen(
                                 onClick = {
                                     activeVault?.let { onOpenNote(it.id, note.path) }
                                 },
-                                onLongClick = { selectedNoteForMenu = note },
+                                onLongClick = { selectedNotePathForMenu = note.path },
                             )
                         }
                     }
@@ -295,29 +329,33 @@ fun FileTreeScreen(
         )
     }
 
-    noteToRename?.let { target ->
+    notePathToRename?.let { path ->
+        val target = noteToRename
         NoteNameDialog(
             title = "Rename note",
-            initialValue = VaultPath.of(target.path).nameWithoutExtension,
+            initialValue = VaultPath.ofOrNull(path)?.nameWithoutExtension.orEmpty(),
             confirmLabel = "Rename",
             allowEmpty = false,
-            onDismiss = { noteToRename = null },
+            confirmEnabled = target != null,
+            onDismiss = { notePathToRename = null },
             onConfirm = { newName ->
-                noteToRename = null
-                viewModel.renameNote(target, newName)
+                target?.let {
+                    notePathToRename = null
+                    viewModel.renameNote(it, newName)
+                }
             },
         )
     }
 
     noteToDelete?.let { target ->
         AlertDialog(
-            onDismissRequest = { noteToDelete = null },
+            onDismissRequest = { notePathToDelete = null },
             title = { Text("Delete note") },
             text = { Text("“${target.title}” will be removed from this vault.") },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        noteToDelete = null
+                        notePathToDelete = null
                         viewModel.deleteNote(target)
                     },
                 ) {
@@ -328,7 +366,7 @@ fun FileTreeScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { noteToDelete = null }) {
+                TextButton(onClick = { notePathToDelete = null }) {
                     Text("Cancel")
                 }
             },
@@ -338,14 +376,14 @@ fun FileTreeScreen(
     selectedNoteForMenu?.let { target ->
         NoteActionsSheet(
             note = target,
-            onDismiss = { selectedNoteForMenu = null },
+            onDismiss = { selectedNotePathForMenu = null },
             onRename = {
-                selectedNoteForMenu = null
-                noteToRename = target
+                selectedNotePathForMenu = null
+                notePathToRename = target.path
             },
             onDelete = {
-                selectedNoteForMenu = null
-                noteToDelete = target
+                selectedNotePathForMenu = null
+                notePathToDelete = target.path
             },
         )
     }
@@ -577,11 +615,12 @@ private fun NoteNameDialog(
     initialValue: String,
     confirmLabel: String,
     allowEmpty: Boolean,
+    confirmEnabled: Boolean = true,
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
     var text by rememberSaveable(initialValue) { mutableStateOf(initialValue) }
-    val canConfirm = allowEmpty || text.trim().isNotEmpty()
+    val canConfirm = confirmEnabled && (allowEmpty || text.trim().isNotEmpty())
 
     AlertDialog(
         onDismissRequest = onDismiss,

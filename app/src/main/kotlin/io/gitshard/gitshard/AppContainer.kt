@@ -113,6 +113,7 @@ class AppContainer(context: Context) {
         indexer = vaultIndexer,
         noteService = noteService,
         syncCoordinator = syncCoordinator,
+        dispatchers = dispatchers,
     )
 
     fun editorViewModel(vaultId: String, notePath: String): EditorViewModel = EditorViewModel(

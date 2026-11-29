@@ -27,6 +27,15 @@ class TemplateExpander(
         }
     }
 
+    fun formatDate(
+        dateTime: ZonedDateTime,
+        momentPattern: String,
+    ): String? {
+        val trimmed = momentPattern.trim()
+        if (trimmed.isEmpty()) return null
+        return formatDateTime(dateTime, trimmed)
+    }
+
     private fun formatDateTime(dateTime: ZonedDateTime, momentPattern: String): String? =
         runCatching {
             val javaPattern = momentToJavaPattern(momentPattern)
@@ -35,34 +44,59 @@ class TemplateExpander(
 
     internal fun momentToJavaPattern(pattern: String): String {
         val out = StringBuilder(pattern.length + 8)
+        var inLiteral = false
         var i = 0
-        while (i < pattern.length) {
-            if (pattern[i] == '[') {
-                val close = pattern.indexOf(']', i + 1)
-                if (close > i) {
-                    val literal = pattern.substring(i + 1, close).replace("'", "''")
-                    out.append('\'').append(literal).append('\'')
-                    i = close + 1
-                    continue
-                }
+
+        fun openLiteral() {
+            if (!inLiteral) {
+                out.append('\'')
+                inLiteral = true
             }
+        }
+
+        fun closeLiteral() {
+            if (inLiteral) {
+                out.append('\'')
+                inLiteral = false
+            }
+        }
+
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (ch == '[') {
+                val close = pattern.indexOf(']', i + 1)
+                require(close > i) { "Unclosed literal '[' in pattern: $pattern" }
+                if (close > i + 1) {
+                    openLiteral()
+                    for (k in (i + 1) until close) {
+                        val lit = pattern[k]
+                        if (lit == '\'') out.append("''") else out.append(lit)
+                    }
+                }
+                i = close + 1
+                continue
+            }
+            require(ch != ']') { "Unmatched ']' in pattern: $pattern" }
 
             val token = MOMENT_TOKENS.firstOrNull { (m, _) -> pattern.startsWith(m, i) }
             if (token != null) {
+                closeLiteral()
                 out.append(token.second)
                 i += token.first.length
             } else {
-                val ch = pattern[i]
                 if (ch.isLetter()) {
-                    out.append('\'').append(ch).append('\'')
+                    openLiteral()
+                    out.append(ch)
                 } else if (ch == '\'') {
                     out.append("''")
                 } else {
+                    closeLiteral()
                     out.append(ch)
                 }
                 i++
             }
         }
+        closeLiteral()
         return out.toString()
     }
 

@@ -7,10 +7,12 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 class VaultStorageTest {
 
@@ -71,5 +73,44 @@ class VaultStorageTest {
         assertTrue(failure is IllegalArgumentException)
         assertEquals("# A", storage.readText(vaultRoot, pathA))
         assertEquals("# B", storage.readText(vaultRoot, pathB))
+    }
+
+    @Test
+    fun `rename changes case of actual filename on disk`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val storage = VaultStorage(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val vaultRoot = tempFolder.newFolder("case-rename-vault")
+
+        val lower = VaultPath.of("note.md")
+        val upper = VaultPath.of("Note.md")
+        storage.writeText(vaultRoot, lower, "# Lower")
+
+        storage.rename(vaultRoot, lower, upper)
+
+        assertEquals(listOf("Note.md"), vaultRoot.list()?.toList())
+        assertEquals("# Lower", storage.readText(vaultRoot, upper))
+    }
+
+    @Test
+    fun `rename refuses to overwrite distinct case-colliding file on case-sensitive filesystem`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val storage = VaultStorage(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val vaultRoot = tempFolder.newFolder("case-collision-vault")
+
+        val probeLower = File(vaultRoot, "probe.tmp").apply { writeText("a") }
+        val isCaseSensitiveFs = !File(vaultRoot, "PROBE.tmp").exists()
+        probeLower.delete()
+        assumeTrue("Requires case-sensitive filesystem", isCaseSensitiveFs)
+
+        val lower = VaultPath.of("note.md")
+        val upper = VaultPath.of("Note.md")
+        storage.writeText(vaultRoot, lower, "# Lower")
+        storage.writeText(vaultRoot, upper, "# Upper")
+        assertFalse(Files.isSameFile(File(vaultRoot, lower.value).toPath(), File(vaultRoot, upper.value).toPath()))
+
+        val error = runCatching { storage.rename(vaultRoot, lower, upper) }.exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+        assertEquals("# Lower", storage.readText(vaultRoot, lower))
+        assertEquals("# Upper", storage.readText(vaultRoot, upper))
     }
 }

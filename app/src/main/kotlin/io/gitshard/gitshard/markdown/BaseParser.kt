@@ -20,24 +20,11 @@ class BaseParser {
         val bodyOffset = frontmatter.endOffset
         val body = if (bodyOffset == 0) content else content.substring(bodyOffset)
 
-        val root = MarkdownParser(flavour, true, CancellationToken.NonCancellable)
-            .buildMarkdownTreeFromString(body as CharSequence)
-        val excludedRanges = ArrayList<IntRange>()
-        val rawHeadings = ArrayList<Pair<Int, NoteHeading>>()
-        val rawTasks = ArrayList<RawTask>()
-
-        collectFromAst(
-            node = root,
-            body = body,
-            bodyOffset = bodyOffset,
-            lineIndex = lineIndex,
-            excludedRanges = excludedRanges,
-            headings = rawHeadings,
-            tasks = rawTasks,
-        )
-
-        val astExcluded = mergeRanges(excludedRanges)
-        val commentRanges = collectObsidianComments(body, astExcluded)
+        val astPass = parseBodyWithMaskedComments(body, bodyOffset, lineIndex)
+        val commentRanges = astPass.commentRanges
+        val astExcluded = astPass.astExcluded
+        val rawHeadings = astPass.headings
+        val rawTasks = astPass.tasks
         val mergedExcluded = if (commentRanges.isEmpty()) astExcluded else mergeRanges(astExcluded + commentRanges)
 
         val headings = rawHeadings
@@ -84,7 +71,7 @@ class BaseParser {
             ?.takeIf { it.isNotBlank() }
         val title = titleFromYaml ?: headings.firstOrNull { it.level == 1 }?.text
 
-        val snippet = buildSnippet(body)
+        val snippet = buildSnippet(body, commentRanges)
 
         return ParsedNote(
             title = title,
@@ -155,12 +142,18 @@ class BaseParser {
         val contentNode = node.children.firstOrNull {
             it.type == MarkdownTokenTypes.ATX_CONTENT || it.type == MarkdownTokenTypes.SETEXT_CONTENT
         }
+        val isAtx = node.type != MarkdownElementTypes.SETEXT_1 && node.type != MarkdownElementTypes.SETEXT_2
         val rawText = (contentNode ?: node).getTextInNode(body).toString()
-        val cleaned = rawText
-            .trim()
-            .removePrefix("#".repeat(level))
-            .replace(TRAILING_ATX_HASHES, "")
-            .trim()
+        val withoutLeadingHashes = if (contentNode == null && isAtx) {
+            rawText.trimStart().removePrefix("#".repeat(level))
+        } else {
+            rawText
+        }
+        val cleaned = if (isAtx) {
+            withoutLeadingHashes.replace(TRAILING_ATX_HASHES, "").trim()
+        } else {
+            withoutLeadingHashes.trim()
+        }
         if (cleaned.isEmpty()) return null
 
         return NoteHeading(
@@ -255,25 +248,205 @@ class BaseParser {
         return tags
     }
 
-    private fun collectObsidianComments(body: String, astExcluded: List<IntRange>): List<IntRange> {
-        val comments = ArrayList<IntRange>()
+    private data class BodyAstPass(
+        val astExcluded: List<IntRange>,
+        val commentRanges: List<IntRange>,
+        val headings: List<Pair<Int, NoteHeading>>,
+        val tasks: List<RawTask>,
+    )
+
+    private fun parseBodyWithMaskedComments(
+        body: String,
+        bodyOffset: Int,
+        lineIndex: LineIndex,
+    ): BodyAstPass {
+        val commentRanges = ArrayList<IntRange>()
+        var maskedChars: CharArray? = null
+        var astBody = body
         var searchFrom = 0
-        while (searchFrom < body.length) {
-            val open = body.indexOf("%%", searchFrom)
-            if (open < 0) break
-            if (isExcluded(open, astExcluded)) {
-                searchFrom = open + 2
-                continue
+
+        while (true) {
+            val root = MarkdownParser(flavour, true, CancellationToken.NonCancellable)
+                .buildMarkdownTreeFromString(astBody as CharSequence)
+            val excludedRanges = ArrayList<IntRange>()
+            val rawHeadings = ArrayList<Pair<Int, NoteHeading>>()
+            val rawTasks = ArrayList<RawTask>()
+
+            collectFromAst(
+                node = root,
+                body = body,
+                bodyOffset = bodyOffset,
+                lineIndex = lineIndex,
+                excludedRanges = excludedRanges,
+                headings = rawHeadings,
+                tasks = rawTasks,
+            )
+
+            val astExcluded = mergeRanges(excludedRanges)
+            if (searchFrom >= body.length || body.indexOf("%%", searchFrom) < 0) {
+                return BodyAstPass(astExcluded, commentRanges, rawHeadings, rawTasks)
             }
-            val close = body.indexOf("%%", open + 2)
-            if (close < 0) {
-                comments.add(open until body.length)
-                break
+
+            val newComments = ArrayList<IntRange>()
+            var cursor = searchFrom
+            var reparseBeforeContinuing = false
+
+            while (cursor < body.length) {
+                val open = body.indexOf("%%", cursor)
+                if (open < 0) break
+                if (isExcluded(open, astExcluded)) {
+                    cursor = open + 2
+                    continue
+                }
+                val close = body.indexOf("%%", open + 2)
+                val comment = if (close < 0) open until body.length else open until (close + 2)
+                newComments.add(comment)
+                cursor = comment.last + 1
+
+                if (close < 0 || commentAffectsFollowingAst(body, comment, astExcluded)) {
+                    reparseBeforeContinuing = true
+                    break
+                }
             }
-            comments.add(open until (close + 2))
-            searchFrom = close + 2
+
+            if (newComments.isEmpty()) {
+                return BodyAstPass(astExcluded, commentRanges, rawHeadings, rawTasks)
+            }
+
+            commentRanges.addAll(newComments)
+            searchFrom = if (reparseBeforeContinuing) {
+                newComments.last().last + 1
+            } else {
+                body.length
+            }
+
+            val chars = maskedChars ?: body.toCharArray().also { maskedChars = it }
+            applyCommentMask(body, chars, commentRanges, newComments)
+            astBody = String(chars)
         }
-        return comments
+    }
+
+    private fun commentAffectsFollowingAst(
+        body: String,
+        comment: IntRange,
+        astExcluded: List<IntRange>,
+    ): Boolean {
+        if (hasCrossingExcluded(comment, astExcluded)) return true
+        val endLineStart = findLineStart(body, comment.last)
+        val endLineNl = body.indexOf('\n', endLineStart)
+        if (endLineNl < 0 || endLineNl + 1 >= body.length) return false
+        return startsIndentedCodeLine(body, endLineNl + 1)
+    }
+
+    private fun hasCrossingExcluded(comment: IntRange, sortedExcluded: List<IntRange>): Boolean {
+        var low = 0
+        var high = sortedExcluded.lastIndex
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (sortedExcluded[mid].last <= comment.last) {
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return low < sortedExcluded.size && sortedExcluded[low].first in comment
+    }
+
+    private fun startsIndentedCodeLine(body: String, lineStart: Int): Boolean {
+        var spaces = 0
+        var i = lineStart
+        while (i < body.length) {
+            when (body[i]) {
+                ' ' -> {
+                    spaces++
+                    if (spaces >= 4) return true
+                }
+                '\t' -> return true
+                else -> return false
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun applyCommentMask(
+        body: String,
+        chars: CharArray,
+        allComments: List<IntRange>,
+        newComments: List<IntRange>,
+    ) {
+        var commentIdx = 0
+        var lastProcessedLineStart = -1
+
+        for (added in newComments) {
+            var lineStart = findLineStart(body, added.first)
+            if (lineStart <= lastProcessedLineStart) {
+                val nl = body.indexOf('\n', lastProcessedLineStart)
+                if (nl < 0) break
+                lineStart = nl + 1
+            }
+
+            while (lineStart <= added.last && lineStart < chars.size) {
+                val nl = body.indexOf('\n', lineStart)
+                val lineEnd = if (nl < 0) chars.size else nl
+                lastProcessedLineStart = lineStart
+
+                while (commentIdx < allComments.size && allComments[commentIdx].last < lineStart) {
+                    commentIdx++
+                }
+
+                val hasVisibleText = hasVisibleTextOnLine(body, lineStart, lineEnd, allComments, commentIdx)
+                val replacement = if (hasVisibleText) 'x' else ' '
+
+                var idx = commentIdx
+                while (idx < allComments.size) {
+                    val range = allComments[idx]
+                    if (range.first >= lineEnd) break
+                    val start = maxOf(lineStart, range.first)
+                    val end = minOf(lineEnd - 1, range.last)
+                    for (pos in start..end) {
+                        val c = chars[pos]
+                        if (c != '\r' && c != '\n') {
+                            chars[pos] = replacement
+                        }
+                    }
+                    idx++
+                }
+
+                if (nl < 0) break
+                lineStart = nl + 1
+            }
+        }
+    }
+
+    private fun findLineStart(text: String, offset: Int): Int {
+        if (offset <= 0) return 0
+        val prevNl = text.lastIndexOf('\n', offset - 1)
+        return if (prevNl < 0) 0 else prevNl + 1
+    }
+
+    private fun hasVisibleTextOnLine(
+        body: String,
+        lineStart: Int,
+        lineEnd: Int,
+        commentRanges: List<IntRange>,
+        startIdx: Int,
+    ): Boolean {
+        var cursor = lineStart
+        var idx = startIdx
+        while (idx < commentRanges.size && cursor < lineEnd) {
+            val range = commentRanges[idx]
+            if (range.first >= lineEnd) break
+            for (pos in cursor until minOf(range.first, lineEnd)) {
+                if (!body[pos].isWhitespace()) return true
+            }
+            cursor = maxOf(cursor, minOf(range.last + 1, lineEnd))
+            idx++
+        }
+        for (pos in cursor until lineEnd) {
+            if (!body[pos].isWhitespace()) return true
+        }
+        return false
     }
 
     private fun parseFrontmatter(content: String): Frontmatter {
@@ -387,13 +560,24 @@ class BaseParser {
         }
     }
 
-    private fun buildSnippet(body: String): String {
+    private fun buildSnippet(body: String, commentRanges: List<IntRange>): String {
         if (body.isBlank()) return ""
         val sb = StringBuilder(SNIPPET_MAX_LENGTH + 16)
         var inCodeFence = false
+        var commentIdx = 0
+        var lineStart = 0
 
-        for (rawLine in body.lineSequence()) {
-            val trimmed = rawLine.trim()
+        while (lineStart < body.length) {
+            val nl = body.indexOf('\n', lineStart)
+            val lineEnd = if (nl < 0) body.length else nl
+            val nextStart = if (nl < 0) body.length else nl + 1
+            while (commentIdx < commentRanges.size && commentRanges[commentIdx].last < lineStart) {
+                commentIdx++
+            }
+            val visibleLine = extractVisibleLine(body, lineStart, lineEnd, commentRanges, commentIdx)
+            lineStart = nextStart
+
+            val trimmed = visibleLine.trim()
             if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
                 inCodeFence = !inCodeFence
                 continue
@@ -417,9 +601,39 @@ class BaseParser {
         }
     }
 
+    private fun extractVisibleLine(
+        body: String,
+        lineStart: Int,
+        lineEnd: Int,
+        commentRanges: List<IntRange>,
+        startCommentIdx: Int,
+    ): String {
+        if (lineStart >= lineEnd) return ""
+        if (startCommentIdx >= commentRanges.size) return body.substring(lineStart, lineEnd)
+        val first = commentRanges[startCommentIdx]
+        if (first.first >= lineEnd) return body.substring(lineStart, lineEnd)
+        if (first.first <= lineStart && first.last >= lineEnd - 1) return ""
+
+        val out = StringBuilder(lineEnd - lineStart)
+        var cursor = lineStart
+        var idx = startCommentIdx
+        while (idx < commentRanges.size && cursor < lineEnd) {
+            val range = commentRanges[idx]
+            if (range.first >= lineEnd) break
+            if (range.first > cursor) {
+                out.append(body, cursor, range.first)
+            }
+            cursor = maxOf(cursor, minOf(range.last + 1, lineEnd))
+            idx++
+        }
+        if (cursor < lineEnd) {
+            out.append(body, cursor, lineEnd)
+        }
+        return out.toString()
+    }
+
     private fun cleanLineForSnippet(line: String): String {
         var result = line
-            .replace(OBSIDIAN_COMMENT_INLINE_REGEX, "")
             .replace(EMBED_REGEX, "")
             .replace(WIKILINK_DISPLAY_REGEX) { match ->
                 val (_, alias) = splitWikilinkAlias(match.groupValues[1])
@@ -634,7 +848,6 @@ class BaseParser {
         val TAG_HAS_NON_DIGIT_REGEX = Regex("""[\p{L}_-]""")
         val YAML_TAG_DELIMITERS = Regex("""[\s,]+""")
         val DUE_DATE_REGEX = Regex("""(?:📅\s*(\d{4}-\d{2}-\d{2})|\[due::\s*(\d{4}-\d{2}-\d{2})])""")
-        val OBSIDIAN_COMMENT_INLINE_REGEX = Regex("""%%.*?%%""")
         val MD_LINK_REGEX = Regex("""\[([^\]]+)]\([^)]+\)""")
         val LEADING_MD_MARKERS_REGEX = Regex("""^(?:#{1,6}\s+|>\s+|(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)""")
         val INLINE_FORMAT_CHARS_REGEX = Regex("""[*_~`]+""")

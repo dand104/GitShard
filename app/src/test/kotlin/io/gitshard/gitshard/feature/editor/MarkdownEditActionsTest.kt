@@ -17,7 +17,6 @@ class MarkdownEditActionsTest {
         assertEquals("A\n- [ ] B", atLineStart.text)
         assertEquals(TextRange(8), atLineStart.selection)
 
-        // Cursor inside prefix clamps back to lineStart instead of underflowing onto previous line.
         val insidePrefix = MarkdownEditActions.computeToggleLinePrefix(
             text = "First\n- [ ] Task",
             selection = TextRange(8),

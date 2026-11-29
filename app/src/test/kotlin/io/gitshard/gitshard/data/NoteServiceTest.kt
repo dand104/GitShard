@@ -24,6 +24,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneOffset
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -119,6 +120,39 @@ class NoteServiceTest {
         releaseIndex.complete(Unit)
         saveJob.await()
         assertEquals("Fresh content", readJob.await())
+    }
+
+    @Test
+    fun `openOrCreateDailyNote falls back to ISO date on malformed daily format instead of raw placeholder`() = runTest {
+        val vaultDir = tempFolder.newFolder("vault-daily-fallback")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+        val config = NoteConfigStore(dispatchers)
+        val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
+        registry.upsert(VaultConfig(id = "v1", name = "Test", rootPath = vaultDir.path), setActive = true)
+        val service = NoteService(
+            vaultRegistry = registry,
+            storage = VaultStorage(dispatchers),
+            indexSingleFile = { _, _, _, _ -> },
+            reindexPaths = { _, _, _ -> },
+            config = config,
+            clock = fixedClock,
+        )
+
+        config.updateDailyNotesConfig(vaultDir) {
+            it.copy(folder = "Daily", format = "YYYY-[unclosed")
+        }
+        val unclosedResult = service.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 28))
+        assertTrue(unclosedResult.created)
+        assertEquals(VaultPath.of("Daily/2026-11-28.md"), unclosedResult.path)
+
+        config.updateDailyNotesConfig(vaultDir) {
+            it.copy(folder = "Daily", format = "MMMMMMM")
+        }
+        val invalidTokenResult = service.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 29))
+        assertTrue(invalidTokenResult.created)
+        assertEquals(VaultPath.of("Daily/2026-11-29.md"), invalidTokenResult.path)
+        assertFalse(invalidTokenResult.path.value.contains("{{"))
     }
 
     private suspend fun TestScope.createService(

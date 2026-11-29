@@ -3,18 +3,25 @@ package io.gitshard.gitshard.git
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.AtomicFileWriter
 import io.gitshard.gitshard.core.VaultPath
+import io.gitshard.gitshard.git.jgit.CoroutineProgressMonitor
 import io.gitshard.gitshard.git.jgit.JGitClient
 import io.gitshard.gitshard.testutil.IsolatedJGitRule
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.lib.ProgressMonitor
 import org.eclipse.jgit.transport.URIish
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class JGitClientTest {
 
@@ -255,5 +262,181 @@ class JGitClientTest {
         pullResult as PullResult.Merged
         assertEquals(setOf(VaultPath.of("Notes.md")), pullResult.changedPaths)
         assertEquals("# Notes\n", File(localB, "Notes.md").readText())
+    }
+
+    @Test
+    fun `commitAllIfDirty auto-stages cleaned two-sided text conflicts and skips binary or missing files`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+
+        val bareRemote = tempFolder.newFolder("auto-resolve-remote.git")
+        Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
+        val remoteUri = bareRemote.toURI().toString()
+
+        val clientA = File(tempFolder.root, "ar-a")
+        val clientB = File(tempFolder.root, "ar-b")
+        client.clone(remoteUri, clientA)
+
+        AtomicFileWriter.writeText(File(clientA, "A.md"), "# A\nbase\n")
+        AtomicFileWriter.writeText(File(clientA, "B.md"), "# B\nbase\n")
+        File(clientA, "img.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x00, 0x01))
+        client.commitAllIfDirty(clientA, "Base")
+        assertEquals(PushResult.Pushed, client.push(clientA))
+
+        client.clone(remoteUri, clientB)
+
+        AtomicFileWriter.writeText(File(clientA, "A.md"), "# A\nremote\n")
+        AtomicFileWriter.writeText(File(clientA, "B.md"), "# B\nremote\n")
+        File(clientA, "img.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x00, 0x02))
+        client.commitAllIfDirty(clientA, "Remote edits")
+        assertEquals(PushResult.Pushed, client.push(clientA))
+
+        AtomicFileWriter.writeText(File(clientB, "A.md"), "# A\nlocal\n")
+        AtomicFileWriter.writeText(File(clientB, "B.md"), "# B\nlocal\n")
+        File(clientB, "img.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x00, 0x03))
+        client.commitAllIfDirty(clientB, "Local edits")
+
+        assertTrue(client.pull(clientB) is PullResult.Conflicts)
+
+        // Overwrite A.md with exact local HEAD text (no markers); B.md still has markers, img.png is binary.
+        AtomicFileWriter.writeText(File(clientB, "A.md"), "# A\nlocal\n")
+        val partial = client.commitAllIfDirty(clientB, "Attempt merge")
+        assertTrue(partial is CommitResult.HasConflicts)
+        partial as CommitResult.HasConflicts
+        assertFalse(VaultPath.of("A.md") in partial.paths)
+        assertTrue(VaultPath.of("B.md") in partial.paths)
+        assertTrue(VaultPath.of("img.png") in partial.paths)
+
+        // Deleting B.md from disk without markResolved(deleted = true) must stay unresolved.
+        assertTrue(File(clientB, "B.md").delete())
+        val afterDelete = client.commitAllIfDirty(clientB, "Attempt after delete")
+        assertTrue(afterDelete is CommitResult.HasConflicts)
+        assertTrue(VaultPath.of("B.md") in (afterDelete as CommitResult.HasConflicts).paths)
+
+        AtomicFileWriter.writeText(File(clientB, "B.md"), "# B\nlocal\n")
+        client.markResolved(clientB, VaultPath.of("img.png"))
+
+        val merged = client.commitAllIfDirty(clientB, "Complete merge")
+        assertTrue(merged is CommitResult.Committed)
+        assertTrue(client.status(clientB).isClean)
+        assertEquals(PushResult.Pushed, client.push(clientB))
+    }
+
+    @Test
+    fun `commitAllIfDirty does not auto-resolve modify-delete or delete-modify conflicts`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+
+        val bareRemote = tempFolder.newFolder("moddel-remote.git")
+        Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
+        val remoteUri = bareRemote.toURI().toString()
+
+        val clientA = File(tempFolder.root, "md-a")
+        val clientB = File(tempFolder.root, "md-b")
+        client.clone(remoteUri, clientA)
+
+        AtomicFileWriter.writeText(File(clientA, "ModDel.md"), "# ModDel\nbase\n")
+        AtomicFileWriter.writeText(File(clientA, "DelMod.md"), "# DelMod\nbase\n")
+        client.commitAllIfDirty(clientA, "Base")
+        assertEquals(PushResult.Pushed, client.push(clientA))
+
+        client.clone(remoteUri, clientB)
+
+        // Remote deletes ModDel.md and edits DelMod.md.
+        assertTrue(File(clientA, "ModDel.md").delete())
+        AtomicFileWriter.writeText(File(clientA, "DelMod.md"), "# DelMod\nremote edit\n")
+        client.commitAllIfDirty(clientA, "Remote delete + edit")
+        assertEquals(PushResult.Pushed, client.push(clientA))
+
+        // Local edits ModDel.md and deletes DelMod.md.
+        AtomicFileWriter.writeText(File(clientB, "ModDel.md"), "# ModDel\nlocal edit\n")
+        assertTrue(File(clientB, "DelMod.md").delete())
+        client.commitAllIfDirty(clientB, "Local edit + delete")
+
+        val pull = client.pull(clientB)
+        assertTrue(pull is PullResult.Conflicts)
+
+        // Both files exist cleanly on disk with zero conflict markers, yet neither is a two-sided conflict.
+        assertFalse(ConflictParser.hasConflictMarkers(File(clientB, "ModDel.md").readText()))
+        assertFalse(ConflictParser.hasConflictMarkers(File(clientB, "DelMod.md").readText()))
+
+        val blocked = client.commitAllIfDirty(clientB, "Must not silently drop deletions")
+        assertEquals(
+            CommitResult.HasConflicts(setOf(VaultPath.of("ModDel.md"), VaultPath.of("DelMod.md"))),
+            blocked,
+        )
+
+        // Explicit resolution finishes the merge cleanly.
+        client.markResolved(clientB, VaultPath.of("ModDel.md"), deleted = true)
+        client.markResolved(clientB, VaultPath.of("DelMod.md"), deleted = false)
+        val resolved = client.commitAllIfDirty(clientB, "Explicitly resolved")
+        assertTrue(resolved is CommitResult.Committed)
+        assertFalse(File(clientB, "ModDel.md").exists())
+        assertEquals("# DelMod\nremote edit\n", File(clientB, "DelMod.md").readText())
+    }
+
+    @Test
+    fun `credentials toString masks tokens passwords and private keys`() {
+        val tokenStr = GitCredentials.HttpsToken(token = "ghp_super_secret", username = "alice").toString()
+        assertFalse(tokenStr.contains("ghp_super_secret"))
+        assertTrue(tokenStr.contains("alice"))
+
+        val passStr = GitCredentials.HttpsPassword(username = "bob", password = "my_password").toString()
+        assertFalse(passStr.contains("my_password"))
+        assertTrue(passStr.contains("bob"))
+
+        val sshStr = GitCredentials.SshKey(privateKeyPem = "PRIVATE_KEY_BODY", passphrase = "pass").toString()
+        assertFalse(sshStr.contains("PRIVATE_KEY_BODY"))
+        assertFalse(sshStr.contains("pass"))
+        assertTrue(sshStr.contains("hasPassphrase=true"))
+    }
+
+    @Test
+    fun `cancelling coroutine aborts active JGit clone before checkout completes`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seedClient = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val bareRemote = tempFolder.newFolder("cancel-remote.git")
+        Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
+        val remoteUri = bareRemote.toURI().toString()
+
+        val seedDir = File(tempFolder.root, "cancel-seed")
+        seedClient.clone(remoteUri, seedDir)
+        AtomicFileWriter.writeText(File(seedDir, "One.md"), "# One\n")
+        AtomicFileWriter.writeText(File(seedDir, "Two.md"), "# Two\n")
+        seedClient.commitAllIfDirty(seedDir, "Seed")
+        assertEquals(PushResult.Pushed, seedClient.push(seedDir))
+
+        val cloneDir = File(tempFolder.root, "cancelled-clone")
+        val monitorInvoked = AtomicBoolean(false)
+        lateinit var cloneJob: Job
+        val cancellableClient = JGitClient(
+            dispatchers = AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher),
+            progressMonitorFactory = { ctx ->
+                val delegate = CoroutineProgressMonitor(ctx)
+                object : ProgressMonitor by delegate {
+                    override fun beginTask(title: String?, totalWork: Int) {
+                        monitorInvoked.set(true)
+                        cloneJob.cancel()
+                        delegate.beginTask(title, totalWork)
+                    }
+                }
+            },
+        )
+
+        var caught: Throwable? = null
+        cloneJob = launch {
+            try {
+                cancellableClient.clone(remoteUri, cloneDir)
+            } catch (e: Throwable) {
+                caught = e
+                throw e
+            }
+        }
+        cloneJob.join()
+
+        assertTrue(monitorInvoked.get())
+        assertTrue(caught is CancellationException)
+        assertFalse(File(cloneDir, "One.md").exists())
+        assertFalse(File(cloneDir, "Two.md").exists())
     }
 }

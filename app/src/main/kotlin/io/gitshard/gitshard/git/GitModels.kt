@@ -31,17 +31,24 @@ sealed interface GitCredentials {
     data class HttpsToken(
         val token: String,
         val username: String = "git",
-    ) : GitCredentials
+    ) : GitCredentials {
+        override fun toString(): String = "HttpsToken(username=$username, token=***)"
+    }
 
     data class HttpsPassword(
         val username: String,
         val password: String,
-    ) : GitCredentials
+    ) : GitCredentials {
+        override fun toString(): String = "HttpsPassword(username=$username, password=***)"
+    }
 
     data class SshKey(
         val privateKeyPem: String,
         val passphrase: String? = null,
-    ) : GitCredentials
+    ) : GitCredentials {
+        override fun toString(): String =
+            "SshKey(privateKeyPem=***, hasPassphrase=${passphrase != null})"
+    }
 }
 
 enum class FileChangeKind {

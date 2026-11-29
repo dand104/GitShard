@@ -2,6 +2,7 @@ package io.gitshard.gitshard.feature.files
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
 import io.gitshard.gitshard.data.VaultIndexer
@@ -14,19 +15,23 @@ import io.gitshard.gitshard.data.sync.VaultSyncState
 import io.gitshard.gitshard.git.SyncResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class FolderRow(
     val name: String,
@@ -57,24 +62,59 @@ sealed interface FileTreeEvent {
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class FileTreeViewModel(
+class FileTreeViewModel internal constructor(
     private val vaultRegistry: VaultRegistryStore,
-    private val noteDao: NoteDao,
-    private val indexer: VaultIndexer,
+    private val observeAllNotes: (vaultId: String) -> Flow<List<NoteEntity>>,
+    private val syncVaultIndex: suspend (vaultId: String, vaultRoot: File) -> Unit,
     private val noteService: NoteService,
     private val syncCoordinator: VaultSyncCoordinator,
+    private val dispatchers: AppDispatchers = AppDispatchers(),
 ) : ViewModel() {
+
+    constructor(
+        vaultRegistry: VaultRegistryStore,
+        noteDao: NoteDao,
+        indexer: VaultIndexer,
+        noteService: NoteService,
+        syncCoordinator: VaultSyncCoordinator,
+        dispatchers: AppDispatchers = AppDispatchers(),
+    ) : this(
+        vaultRegistry = vaultRegistry,
+        observeAllNotes = noteDao::observeAllNotes,
+        syncVaultIndex = { id, root -> indexer.syncWithDisk(id, root) },
+        noteService = noteService,
+        syncCoordinator = syncCoordinator,
+        dispatchers = dispatchers,
+    )
+
+    private data class FolderListingSnapshot(
+        val vaultId: String?,
+        val folder: String,
+        val listing: FolderListing,
+        val totalNoteCount: Int,
+    )
 
     private val currentFolder = MutableStateFlow("")
     private val isIndexing = MutableStateFlow(false)
-    private val _events = MutableSharedFlow<FileTreeEvent>(extraBufferCapacity = 4)
-    val events: SharedFlow<FileTreeEvent> = _events.asSharedFlow()
+    private val _events = Channel<FileTreeEvent>(Channel.BUFFERED)
+    val events: Flow<FileTreeEvent> = _events.receiveAsFlow()
 
     private val activeVaultFlow = vaultRegistry.activeVault
 
-    private val notesFlow = activeVaultFlow.flatMapLatest { vault ->
-        if (vault == null) flowOf(emptyList()) else noteDao.observeAllNotes(vault.id)
-    }
+    private val notesByVaultFlow = activeVaultFlow
+        .flatMapLatest { vault ->
+            if (vault == null) flowOf(null to emptyList()) else observeAllNotes(vault.id).map { vault.id to it }
+        }
+        .distinctUntilChanged()
+
+    private val listingFlow = combine(notesByVaultFlow, currentFolder) { (vaultId, allNotes), folder ->
+        FolderListingSnapshot(
+            vaultId = vaultId,
+            folder = folder,
+            listing = buildFolderListing(allNotes, folder),
+            totalNoteCount = allNotes.size,
+        )
+    }.flowOn(dispatchers.default)
 
     private val syncStateFlow = activeVaultFlow.flatMapLatest { vault ->
         if (vault == null) flowOf(VaultSyncState.Idle) else syncCoordinator.observeState(vault.id)
@@ -82,21 +122,22 @@ class FileTreeViewModel(
 
     val uiState: StateFlow<FileTreeUiState> = combine(
         vaultRegistry.state,
-        currentFolder,
-        notesFlow,
+        listingFlow,
         isIndexing,
         syncStateFlow,
-    ) { registry, folder, allNotes, indexing, syncState ->
-        val listing = buildFolderListing(allNotes, folder)
+    ) { registry, snapshot, indexing, syncState ->
+        val activeVaultId = registry.activeVault?.id
+        val isListingPending = activeVaultId != null && snapshot.vaultId != activeVaultId
+        val matched = snapshot.takeIf { !isListingPending }
         FileTreeUiState(
             isInitialized = true,
             vaults = registry.vaults,
             activeVault = registry.activeVault,
-            currentFolder = folder,
-            folders = listing.folders,
-            notes = listing.notes,
-            totalNoteCount = allNotes.size,
-            isIndexing = indexing,
+            currentFolder = matched?.folder.orEmpty(),
+            folders = matched?.listing?.folders.orEmpty(),
+            notes = matched?.listing?.notes.orEmpty(),
+            totalNoteCount = matched?.totalNoteCount ?: 0,
+            isIndexing = indexing || isListingPending,
             syncState = syncState,
         )
     }.stateIn(
@@ -145,11 +186,11 @@ class FileTreeViewModel(
                     title = title,
                     folder = folder,
                 )
-                _events.tryEmit(FileTreeEvent.OpenNote(vault.id, createdPath.value))
+                _events.trySend(FileTreeEvent.OpenNote(vault.id, createdPath.value))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.tryEmit(FileTreeEvent.ShowMessage(e.message ?: "Failed to create note"))
+                _events.trySend(FileTreeEvent.ShowMessage(e.message ?: "Failed to create note"))
             }
         }
     }
@@ -159,11 +200,11 @@ class FileTreeViewModel(
         viewModelScope.launch {
             try {
                 val result = noteService.openOrCreateDailyNote(vault.id)
-                _events.tryEmit(FileTreeEvent.OpenNote(vault.id, result.path.value))
+                _events.trySend(FileTreeEvent.OpenNote(vault.id, result.path.value))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.tryEmit(FileTreeEvent.ShowMessage(e.message ?: "Failed to open daily note"))
+                _events.trySend(FileTreeEvent.ShowMessage(e.message ?: "Failed to open daily note"))
             }
         }
     }
@@ -171,7 +212,7 @@ class FileTreeViewModel(
     fun renameNote(note: NoteEntity, newName: String) {
         val targetPath = resolveRenameTarget(note.folderPath, newName)
         if (targetPath == null) {
-            _events.tryEmit(FileTreeEvent.ShowMessage("Invalid file name"))
+            _events.trySend(FileTreeEvent.ShowMessage("Invalid file name"))
             return
         }
         val from = VaultPath.of(note.path)
@@ -183,7 +224,7 @@ class FileTreeViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.tryEmit(FileTreeEvent.ShowMessage(e.message ?: "Failed to rename note"))
+                _events.trySend(FileTreeEvent.ShowMessage(e.message ?: "Failed to rename note"))
             }
         }
     }
@@ -195,7 +236,7 @@ class FileTreeViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.tryEmit(FileTreeEvent.ShowMessage(e.message ?: "Failed to delete note"))
+                _events.trySend(FileTreeEvent.ShowMessage(e.message ?: "Failed to delete note"))
             }
         }
     }
@@ -204,8 +245,8 @@ class FileTreeViewModel(
         val vault = uiState.value.activeVault ?: return
         viewModelScope.launch {
             when (val result = syncCoordinator.sync(vault.id)) {
-                is SyncResult.Error -> _events.tryEmit(FileTreeEvent.ShowMessage(result.message))
-                is SyncResult.Conflicts -> _events.tryEmit(
+                is SyncResult.Error -> _events.trySend(FileTreeEvent.ShowMessage(result.message))
+                is SyncResult.Conflicts -> _events.trySend(
                     FileTreeEvent.ShowMessage("Sync conflicts in ${result.paths.size} file(s)"),
                 )
                 SyncResult.UpToDate,
@@ -218,9 +259,11 @@ class FileTreeViewModel(
     private suspend fun reindexActiveVault(vault: VaultConfig) {
         isIndexing.value = true
         try {
-            indexer.syncWithDisk(vault.id, vault.rootDir)
+            syncVaultIndex(vault.id, vault.rootDir)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: Exception) {
+            _events.trySend(FileTreeEvent.ShowMessage(e.message ?: "Failed to index vault"))
         } finally {
             isIndexing.value = false
         }

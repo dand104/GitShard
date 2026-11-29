@@ -9,7 +9,7 @@ object FtsQueryBuilder {
 
         for (ch in raw) {
             if (ch.isLetterOrDigit()) {
-                current.append(ch)
+                current.append(ch.lowercaseChar())
             } else if (current.isNotEmpty()) {
                 tokens.add(current.toString())
                 current.clear()

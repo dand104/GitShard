@@ -85,6 +85,18 @@ object ConflictParser {
     ): List<ConflictFile> =
         paths.sorted().map { path -> loadFile(repoDir, path, maxFileBytes) }
 
+    internal fun isCleanTextFile(
+        repoDir: File,
+        path: VaultPath,
+        maxFileBytes: Long = DEFAULT_MAX_FILE_BYTES,
+    ): Boolean {
+        val file = path.resolveIn(repoDir)
+        if (!file.exists() || !file.isFile) return false
+        if (file.length() > maxFileBytes) return false
+        if (looksBinary(file)) return false
+        return !hasConflictMarkers(file.readText(Charsets.UTF_8))
+    }
+
     fun hasConflictMarkers(content: String): Boolean {
         var sawOurs = false
         var sawSep = false

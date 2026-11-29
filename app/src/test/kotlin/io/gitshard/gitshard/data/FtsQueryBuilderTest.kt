@@ -8,13 +8,23 @@ import org.junit.Test
 class FtsQueryBuilderTest {
 
     @Test
-    fun `sanitizes punctuation quotes and preserves unicode tokens`() {
+    fun `lowercases tokens sanitizes punctuation and preserves unicode`() {
         assertEquals(
             "café* room* 2026*",
-            FtsQueryBuilder.buildPrefixQuery("Café: \"Room\" (2026)!".lowercase()),
+            FtsQueryBuilder.buildPrefixQuery("Café: \"Room\" (2026)!"),
         )
         assertEquals("foo* bar*", FtsQueryBuilder.buildPrefixQuery("foo-bar"))
-        assertEquals("GitShard* FTS4*", FtsQueryBuilder.buildPrefixQuery("  GitShard   FTS4  "))
+        assertEquals("gitshard* fts4*", FtsQueryBuilder.buildPrefixQuery("  GitShard   FTS4  "))
+    }
+
+    @Test
+    fun `neutralizes uppercase SQLite FTS4 boolean and proximity operators`() {
+        assertEquals(
+            "android* or* kotlin* and* not* near* 3*",
+            FtsQueryBuilder.buildPrefixQuery("Android OR Kotlin AND NOT NEAR/3"),
+        )
+        assertEquals("or*", FtsQueryBuilder.buildPrefixQuery("OR"))
+        assertEquals("not*", FtsQueryBuilder.buildPrefixQuery("NOT"))
     }
 
     @Test

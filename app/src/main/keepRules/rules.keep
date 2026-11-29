@@ -11,22 +11,43 @@
 #   public *;
 #}
 # Navigation 3 @Serializable Route keys & kotlinx.serialization
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, EnclosingMethod, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
     *** Companion;
 }
--keepclasseswithmembers class * {
-    public static kotlinx.serialization.KSerializer serializer(...);
-}
--keep,includedescriptorclasses class io.gitshard.gitshard.navigation.**$$serializer { *; }
--keepclassmembers class io.gitshard.gitshard.navigation.** {
+
+-keep,includedescriptorclasses class io.gitshard.gitshard.navigation.Route {
+    kotlinx.serialization.KSerializer serializer(...);
     *** Companion;
 }
--keep,includedescriptorclasses class io.gitshard.gitshard.data.prefs.**$$serializer { *; }
--keepclassmembers class io.gitshard.gitshard.data.prefs.** {
-    *** Companion;
+-keep,includedescriptorclasses class io.gitshard.gitshard.navigation.Route$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class * implements io.gitshard.gitshard.navigation.Route {
+    kotlinx.serialization.KSerializer serializer(...);
+    *** Companion;
+    *** INSTANCE;
+}
+-if class * implements io.gitshard.gitshard.navigation.Route
+-keep,includedescriptorclasses class <1>$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if class * implements io.gitshard.gitshard.navigation.Route
+-keep,includedescriptorclasses class <1>$$serializer { *; }
+
+-if @kotlinx.serialization.Serializable class io.gitshard.gitshard.data.prefs.**
+-keepclassmembers class io.gitshard.gitshard.data.prefs.<1> {
+    kotlinx.serialization.KSerializer serializer(...);
+    *** Companion;
+    *** INSTANCE;
+}
+-if @kotlinx.serialization.Serializable class io.gitshard.gitshard.data.prefs.**
+-keepclassmembers class io.gitshard.gitshard.data.prefs.<1>$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-if @kotlinx.serialization.Serializable class io.gitshard.gitshard.data.prefs.**
+-keep,includedescriptorclasses class io.gitshard.gitshard.data.prefs.<1>$$serializer { *; }
 
 -keep class org.eclipse.jgit.internal.JGitText { *; }
 -keep class * extends org.eclipse.jgit.nls.TranslationBundle { *; }

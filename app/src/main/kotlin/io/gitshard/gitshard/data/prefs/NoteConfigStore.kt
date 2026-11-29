@@ -2,6 +2,8 @@ package io.gitshard.gitshard.data.prefs
 
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.AtomicFileWriter
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -12,6 +14,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 enum class NewFileLocation(val rawValue: String) {
     ROOT("root"),
@@ -57,6 +60,8 @@ data class TemplatesConfig(
 class NoteConfigStore(
     private val dispatchers: AppDispatchers = AppDispatchers(),
 ) {
+    private val fileLocks = ConcurrentHashMap<String, Mutex>()
+
     suspend fun readAppConfig(vaultRoot: File): NoteAppConfig =
         readConfig(vaultRoot, APP_JSON, ::parseAppConfig)
 
@@ -130,11 +135,14 @@ class NoteConfigStore(
         diff: (before: T, after: T) -> Map<String, JsonElement?>,
     ) = withContext(dispatchers.io) {
         val file = configFile(vaultRoot, fileName)
-        val existing = readObjectStrict(file)
-        val before = parse(existing)
-        val patch = diff(before, transform(before))
-        if (patch.isNotEmpty()) {
-            writeMergedObject(file, existing, patch)
+        val mutex = fileLocks.computeIfAbsent(file.canonicalPath) { Mutex() }
+        mutex.withLock {
+            val existing = readObjectStrict(file)
+            val before = parse(existing)
+            val patch = diff(before, transform(before))
+            if (patch.isNotEmpty()) {
+                writeMergedObject(file, existing, patch)
+            }
         }
     }
 

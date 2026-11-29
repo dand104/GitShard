@@ -3,6 +3,9 @@ package io.gitshard.gitshard.data
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.data.prefs.NewFileLocation
 import io.gitshard.gitshard.data.prefs.NoteConfigStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -16,6 +19,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class NoteConfigStoreTest {
 
@@ -89,5 +94,43 @@ class NoteConfigStoreTest {
         }
 
         store.updateAppConfig(vaultRoot) { it.copy(strictLineBreaks = true) }
+    }
+
+    @Test
+    fun `blocks overlapping updateConfig on same file until first write finishes`() = runBlocking {
+        val store = NoteConfigStore(
+            AppDispatchers(io = Dispatchers.IO, default = Dispatchers.Default, main = Dispatchers.Unconfined),
+        )
+        val vaultRoot = tempFolder.newFolder("concurrent-config")
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondEntered = CountDownLatch(1)
+
+        val job1 = async(Dispatchers.IO) {
+            store.updateAppConfig(vaultRoot) { cfg ->
+                firstEntered.countDown()
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                cfg.copy(newFileLocation = NewFileLocation.FOLDER, newFileFolderPath = "Inbox")
+            }
+        }
+        assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
+
+        val job2 = async(Dispatchers.IO) {
+            store.updateAppConfig(vaultRoot) { cfg ->
+                secondEntered.countDown()
+                cfg.copy(strictLineBreaks = true, useMarkdownLinks = true)
+            }
+        }
+
+        assertFalse(secondEntered.await(150, TimeUnit.MILLISECONDS))
+        releaseFirst.countDown()
+        job1.await()
+        job2.await()
+
+        val finalConfig = store.readAppConfig(vaultRoot)
+        assertEquals(NewFileLocation.FOLDER, finalConfig.newFileLocation)
+        assertEquals("Inbox", finalConfig.newFileFolderPath)
+        assertTrue(finalConfig.strictLineBreaks)
+        assertTrue(finalConfig.useMarkdownLinks)
     }
 }

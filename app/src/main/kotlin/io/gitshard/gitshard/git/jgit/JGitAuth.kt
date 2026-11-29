@@ -1,11 +1,25 @@
 package io.gitshard.gitshard.git.jgit
 
 import io.gitshard.gitshard.git.GitCredentials
+import kotlinx.coroutines.isActive
 import org.eclipse.jgit.api.TransportCommand
+import org.eclipse.jgit.lib.EmptyProgressMonitor
+import org.eclipse.jgit.lib.ProgressMonitor
 import org.eclipse.jgit.transport.CredentialsProvider
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
+import kotlin.coroutines.CoroutineContext
+
+internal class CoroutineProgressMonitor(
+    private val context: CoroutineContext,
+) : EmptyProgressMonitor() {
+    override fun isCancelled(): Boolean =
+        !context.isActive || Thread.currentThread().isInterrupted
+}
 
 internal object JGitAuth {
+
+    fun progressMonitor(context: CoroutineContext): ProgressMonitor =
+        CoroutineProgressMonitor(context)
 
     fun toCredentialsProvider(credentials: GitCredentials): CredentialsProvider? = when (credentials) {
         GitCredentials.None -> null

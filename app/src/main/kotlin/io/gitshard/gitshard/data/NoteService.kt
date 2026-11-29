@@ -231,10 +231,9 @@ class NoteService internal constructor(
             val templatesConfig = config.readTemplatesConfig(vault.rootDir)
             val moment = ZonedDateTime.of(date, LocalTime.now(clock), clock.zone)
 
-            val formattedName = templateExpander.expand(
-                template = "{{date:${dailyConfig.format}}}",
-                title = "",
-                now = moment,
+            val formattedName = templateExpander.formatDate(
+                dateTime = moment,
+                momentPattern = dailyConfig.format,
             )
             val dailyPath = buildDailyNotePath(
                 folder = dailyConfig.folder,
@@ -333,15 +332,17 @@ class NoteService internal constructor(
 
     private fun buildDailyNotePath(
         folder: String,
-        formattedName: String,
+        formattedName: String?,
         fallbackDate: LocalDate,
     ): VaultPath {
         val folderSegments = sanitizePathSegments(folder)
-        val trimmedName = formattedName.trim().let {
+        val trimmedName = formattedName?.trim()?.let {
             if (it.endsWith(".md", ignoreCase = true)) it.dropLast(3) else it
         }
-        val nameSegments = sanitizePathSegments(trimmedName)
-            .ifEmpty { listOf(fallbackDate.toString()) }
+        val nameSegments = trimmedName
+            ?.let(::sanitizePathSegments)
+            ?.takeIf { it.isNotEmpty() }
+            ?: listOf(fallbackDate.toString())
 
         val candidate = (folderSegments + nameSegments).joinToString("/") + ".md"
         return VaultPath.ofOrNull(candidate) ?: VaultPath.of("$fallbackDate.md")

@@ -298,4 +298,14 @@ class VaultDatabaseAndIndexerTest {
         assertTrue(fallbackDaily.created)
         assertEquals(VaultPath.of("2026-11-25.md"), fallbackDaily.path)
     }
+
+    @Test
+    fun searchFtsDoesNotCrashOnUppercaseFtsOperators() = runBlocking {
+        val noteService = createNoteService()
+        noteService.saveNote("v1", VaultPath.of("Guide.md"), "# Android OR Kotlin\nNot near Java\n")
+
+        val query = requireNotNull(FtsQueryBuilder.buildPrefixQuery("Android OR Kotlin NOT NEAR"))
+        val hits = db.noteDao().searchFts("v1", query).first()
+        assertEquals(listOf("Guide.md"), hits.map { it.path })
+    }
 }

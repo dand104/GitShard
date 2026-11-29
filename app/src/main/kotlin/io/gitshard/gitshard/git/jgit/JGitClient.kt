@@ -3,6 +3,7 @@ package io.gitshard.gitshard.git.jgit
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.git.CommitResult
+import io.gitshard.gitshard.git.ConflictParser
 import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.FileChange
 import io.gitshard.gitshard.git.FileChangeKind
@@ -17,6 +18,7 @@ import io.gitshard.gitshard.git.PullResult
 import io.gitshard.gitshard.git.PushResult
 import io.gitshard.gitshard.git.jgit.JGitAuth.applyTransportConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -24,18 +26,21 @@ import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.MergeCommand
 import org.eclipse.jgit.api.MergeResult
 import org.eclipse.jgit.api.ResetCommand
+import org.eclipse.jgit.api.errors.CanceledException
 import org.eclipse.jgit.api.errors.CheckoutConflictException
 import org.eclipse.jgit.api.errors.InvalidConfigurationException
 import org.eclipse.jgit.api.errors.RefNotAdvertisedException
 import org.eclipse.jgit.diff.DiffEntry
 import org.eclipse.jgit.diff.DiffFormatter
 import org.eclipse.jgit.dircache.DirCacheCheckout
+import org.eclipse.jgit.dircache.DirCacheEntry
 import org.eclipse.jgit.errors.CheckoutConflictException as CoreCheckoutConflictException
 import org.eclipse.jgit.lib.BranchConfig
 import org.eclipse.jgit.lib.ConfigConstants
 import org.eclipse.jgit.lib.Constants
 import org.eclipse.jgit.lib.ObjectId
 import org.eclipse.jgit.lib.PersonIdent
+import org.eclipse.jgit.lib.ProgressMonitor
 import org.eclipse.jgit.lib.RefUpdate
 import org.eclipse.jgit.lib.Repository
 import org.eclipse.jgit.lib.RepositoryCache
@@ -50,10 +55,17 @@ import org.eclipse.jgit.util.FS
 import org.eclipse.jgit.util.io.DisabledOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 
-class JGitClient(
-    private val dispatchers: AppDispatchers = AppDispatchers(),
+class JGitClient internal constructor(
+    private val dispatchers: AppDispatchers,
+    private val progressMonitorFactory: (CoroutineContext) -> ProgressMonitor,
 ) : GitClient {
+
+    constructor(dispatchers: AppDispatchers = AppDispatchers()) : this(
+        dispatchers = dispatchers,
+        progressMonitorFactory = JGitAuth::progressMonitor,
+    )
 
     private val repoLocks = ConcurrentHashMap<String, Mutex>()
 
@@ -78,10 +90,11 @@ class JGitClient(
         targetDir: File,
         credentials: GitCredentials,
         branch: String?,
-    ) = withRepoLock(targetDir) {
+    ) = withRepoLockMonitor(targetDir) { monitor ->
         val cmd = Git.cloneRepository()
             .setURI(remoteUrl)
             .setDirectory(targetDir)
+            .setProgressMonitor(monitor)
             .applyTransportConfig(credentials)
         if (!branch.isNullOrBlank()) {
             cmd.setBranch(branch)
@@ -180,29 +193,57 @@ class JGitClient(
     ): CommitResult = withRepoLock(repoDir) {
         openGit(repoDir).use { git ->
             JGitConfig.ensureInternalExcludes(git.repository)
-            val beforeStatus = git.status().call()
-            if (beforeStatus.conflicting.isNotEmpty()) {
-                val paths = beforeStatus.conflicting.mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
-                return@withRepoLock CommitResult.HasConflicts(paths)
+            var currentStatus = git.status().call()
+            val resolvedRawPaths = ArrayList<String>()
+
+            if (currentStatus.conflicting.isNotEmpty()) {
+                val twoSidedPaths = twoSidedConflictPaths(git.repository)
+                val unresolvedPaths = LinkedHashSet<VaultPath>()
+                for (raw in currentStatus.conflicting) {
+                    val path = VaultPath.ofOrNull(raw)
+                    val canAutoStage = path != null &&
+                        raw in twoSidedPaths &&
+                        ConflictParser.isCleanTextFile(repoDir, path)
+                    if (canAutoStage) {
+                        resolvedRawPaths.add(raw)
+                    } else if (path != null) {
+                        unresolvedPaths.add(path)
+                    }
+                }
+
+                if (resolvedRawPaths.isNotEmpty()) {
+                    val addCmd = git.add()
+                    resolvedRawPaths.forEach { addCmd.addFilepattern(it) }
+                    addCmd.call()
+                    currentStatus = git.status().call()
+                }
+
+                if (currentStatus.conflicting.isNotEmpty()) {
+                    val remaining = currentStatus.conflicting
+                        .mapNotNullTo(LinkedHashSet(), VaultPath::ofOrNull)
+                    remaining.addAll(unresolvedPaths)
+                    return@withRepoLock CommitResult.HasConflicts(remaining)
+                }
             }
 
             val isMergeCompletion = git.repository.repositoryState == RepositoryState.MERGING_RESOLVED
             val changedCount = LinkedHashSet<String>().apply {
-                addAll(beforeStatus.added)
-                addAll(beforeStatus.changed)
-                addAll(beforeStatus.removed)
-                addAll(beforeStatus.modified)
-                addAll(beforeStatus.missing)
-                addAll(beforeStatus.untracked)
+                addAll(currentStatus.added)
+                addAll(currentStatus.changed)
+                addAll(currentStatus.removed)
+                addAll(currentStatus.modified)
+                addAll(currentStatus.missing)
+                addAll(currentStatus.untracked)
+                addAll(resolvedRawPaths)
             }.size
             if (!isMergeCompletion && changedCount == 0) {
                 return@withRepoLock CommitResult.NothingToCommit
             }
 
-            if (beforeStatus.untracked.isNotEmpty() || beforeStatus.modified.isNotEmpty()) {
+            if (currentStatus.untracked.isNotEmpty() || currentStatus.modified.isNotEmpty()) {
                 git.add().addFilepattern(".").call()
             }
-            if (beforeStatus.missing.isNotEmpty()) {
+            if (currentStatus.missing.isNotEmpty()) {
                 git.add().setUpdate(true).addFilepattern(".").call()
             }
 
@@ -224,9 +265,9 @@ class JGitClient(
     override suspend fun fetch(
         repoDir: File,
         credentials: GitCredentials,
-    ): FetchResult = withRepoLock(repoDir) {
+    ): FetchResult = withRepoLockMonitor(repoDir) { monitor ->
         openGit(repoDir).use { git ->
-            fetchLocked(git, credentials)
+            fetchLocked(git, credentials, monitor)
         }
     }
 
@@ -243,10 +284,10 @@ class JGitClient(
         repoDir: File,
         credentials: GitCredentials,
         author: GitAuthor,
-    ): PullResult = withRepoLock(repoDir) {
+    ): PullResult = withRepoLockMonitor(repoDir) { monitor ->
         openGit(repoDir).use { git ->
-            checkRepoMergeState(git)?.let { return@withRepoLock it }
-            when (val fetched = fetchLocked(git, credentials)) {
+            checkRepoMergeState(git)?.let { return@withRepoLockMonitor it }
+            when (val fetched = fetchLocked(git, credentials, monitor)) {
                 FetchResult.NoRemote -> PullResult.NoRemote
                 is FetchResult.Failed -> PullResult.Failed(
                     message = fetched.message,
@@ -260,19 +301,20 @@ class JGitClient(
     override suspend fun push(
         repoDir: File,
         credentials: GitCredentials,
-    ): PushResult = withRepoLock(repoDir) {
+    ): PushResult = withRepoLockMonitor(repoDir) { monitor ->
         openGit(repoDir).use { git ->
             val repo = git.repository
             val fullBranch = repo.fullBranch?.takeIf { it.startsWith(Constants.R_HEADS) }
             val branchName = fullBranch?.let(Repository::shortenRefName)
             val remoteName = resolveRemoteName(git, branchName)
-                ?: return@withRepoLock PushResult.NoRemote
+                ?: return@withRepoLockMonitor PushResult.NoRemote
             if (repo.resolve(Constants.HEAD) == null) {
-                return@withRepoLock PushResult.UpToDate
+                return@withRepoLockMonitor PushResult.UpToDate
             }
 
             val pushCmd = git.push()
                 .setRemote(remoteName)
+                .setProgressMonitor(monitor)
                 .applyTransportConfig(credentials)
 
             if (fullBranch != null && branchName != null &&
@@ -284,7 +326,7 @@ class JGitClient(
             val results = pushCmd.call()
 
             val updates = results.flatMap { it.remoteUpdates }
-            if (updates.isEmpty()) return@withRepoLock PushResult.UpToDate
+            if (updates.isEmpty()) return@withRepoLockMonitor PushResult.UpToDate
 
             var anyPushed = false
             for (update in updates) {
@@ -292,12 +334,12 @@ class JGitClient(
                     RemoteRefUpdate.Status.OK -> anyPushed = true
                     RemoteRefUpdate.Status.UP_TO_DATE -> Unit
                     RemoteRefUpdate.Status.REJECTED_NONFASTFORWARD -> {
-                        return@withRepoLock PushResult.RejectedNonFastForward(
+                        return@withRepoLockMonitor PushResult.RejectedNonFastForward(
                             update.message ?: "Remote contains work that you do not have locally",
                         )
                     }
                     else -> {
-                        return@withRepoLock PushResult.Rejected(
+                        return@withRepoLockMonitor PushResult.Rejected(
                             update.message ?: "Push rejected (${update.status})",
                         )
                     }
@@ -376,17 +418,30 @@ class JGitClient(
     }
 
     private suspend fun <T> withRepoLock(repoDir: File, block: () -> T): T =
+        withRepoLockMonitor(repoDir) { block() }
+
+    private suspend fun <T> withRepoLockMonitor(
+        repoDir: File,
+        block: (ProgressMonitor) -> T,
+    ): T =
         withContext(dispatchers.io) {
             val lockKey = repoDir.canonicalPath
             val mutex = repoLocks.computeIfAbsent(lockKey) { Mutex() }
             mutex.withLock {
+                coroutineContext.ensureActive()
+                val monitor = progressMonitorFactory(coroutineContext)
                 try {
-                    block()
+                    block(monitor)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: GitException) {
+                    coroutineContext.ensureActive()
                     throw e
                 } catch (e: Exception) {
+                    coroutineContext.ensureActive()
+                    if (generateSequence<Throwable>(e) { it.cause }.any { it is CanceledException }) {
+                        throw CancellationException("Git operation cancelled", e)
+                    }
                     throw JGitErrorMapper.toGitException(e)
                 }
             }
@@ -394,9 +449,24 @@ class JGitClient(
 
     private fun openGit(repoDir: File): Git = Git.open(repoDir)
 
+    private fun twoSidedConflictPaths(repo: Repository): Set<String> {
+        val stagesByPath = HashMap<String, Int>()
+        val dirCache = repo.readDirCache()
+        for (i in 0 until dirCache.entryCount) {
+            val entry = dirCache.getEntry(i)
+            val stage = entry.stage
+            if (stage > 0) {
+                stagesByPath[entry.pathString] = (stagesByPath[entry.pathString] ?: 0) or (1 shl stage)
+            }
+        }
+        val bothSidesMask = (1 shl DirCacheEntry.STAGE_2) or (1 shl DirCacheEntry.STAGE_3)
+        return stagesByPath.filterValues { (it and bothSidesMask) == bothSidesMask }.keys
+    }
+
     private fun fetchLocked(
         git: Git,
         credentials: GitCredentials,
+        monitor: ProgressMonitor,
     ): FetchResult {
         val repo = git.repository
         val fullBranch = repo.fullBranch
@@ -412,6 +482,7 @@ class JGitClient(
         return try {
             git.fetch()
                 .setRemote(remoteName)
+                .setProgressMonitor(monitor)
                 .applyTransportConfig(credentials)
                 .call()
             FetchResult.Fetched

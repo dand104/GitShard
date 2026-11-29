@@ -21,9 +21,10 @@ class VaultPathIndex(paths: Collection<VaultPath>) {
         val stem = HashMap<String, MutableList<VaultPath>>()
 
         for (path in paths) {
-            exact[path.value.lowercase()] = path
+            val lowerPath = path.value.lowercase()
+            exact[lowerPath] = path
             if (path.isMarkdown) {
-                noExt[path.value.removeSuffix(".md").lowercase()] = path
+                noExt[lowerPath.removeSuffix(".md")] = path
                 stem.getOrPut(path.nameWithoutExtension.lowercase()) { ArrayList() }.add(path)
             }
             fileName.getOrPut(path.name.lowercase()) { ArrayList() }.add(path)
@@ -109,9 +110,15 @@ object WikilinkResolver {
             }
         }
 
+        val tail = normalized.substringAfterLast('/')
         val suggestedBase = VaultPath.ofOrNull(normalized)
-            ?: sourceNote.parent?.resolve(normalized.substringAfterLast('/'))
-            ?: VaultPath.of(normalized.substringAfterLast('/').ifEmpty { "Untitled" })
+            ?: tail
+                .takeIf { it.isNotEmpty() && it != "." && it != ".." }
+                ?.let { segment ->
+                    sourceNote.parent?.let { parent -> VaultPath.ofOrNull("${parent.value}/$segment") }
+                        ?: VaultPath.ofOrNull(segment)
+                }
+            ?: VaultPath.of(FALLBACK_NOTE_NAME)
         return LinkResolution.Unresolved(ensureExtension(suggestedBase), subpath)
     }
 
@@ -163,6 +170,8 @@ object WikilinkResolver {
         }
         return (a.size - common) + (b.size - common)
     }
+
+    private const val FALLBACK_NOTE_NAME = "Untitled"
 
     private val KNOWN_NON_MARKDOWN_EXTENSIONS = setOf(
         "canvas", "base", "pdf", "txt", "json", "csv",
