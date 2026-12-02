@@ -113,4 +113,33 @@ class VaultStorageTest {
         assertEquals("# Lower", storage.readText(vaultRoot, lower))
         assertEquals("# Upper", storage.readText(vaultRoot, upper))
     }
+
+    @Test
+    fun `listDirectEntries returns empty folders and non-markdown files while skipping hidden and md`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val storage = VaultStorage(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val vaultRoot = tempFolder.newFolder("direct-entries")
+
+        storage.writeText(vaultRoot, VaultPath.of("Home.md"), "# Home")
+        storage.createFolder(vaultRoot, VaultPath.of("EmptyDir"))
+        storage.createFolder(vaultRoot, VaultPath.of("Projects/Nested"))
+        File(vaultRoot, "photo.png").writeBytes(byteArrayOf(1, 2, 3))
+        File(vaultRoot, "notes.txt").writeText("raw")
+        File(vaultRoot, ".hidden-file").writeText("skip")
+        File(vaultRoot, ".obsidian/app.json").apply {
+            parentFile?.mkdirs()
+            writeText("{}")
+        }
+
+        val rootEntries = storage.listDirectEntries(vaultRoot, "")
+        assertEquals(listOf("EmptyDir", "Projects"), rootEntries.folderPaths)
+        assertEquals(
+            listOf(VaultPath.of("notes.txt"), VaultPath.of("photo.png")),
+            rootEntries.attachmentFiles.map { it.path },
+        )
+
+        val projectsEntries = storage.listDirectEntries(vaultRoot, "Projects")
+        assertEquals(listOf("Projects/Nested"), projectsEntries.folderPaths)
+        assertTrue(projectsEntries.attachmentFiles.isEmpty())
+    }
 }

@@ -26,6 +26,11 @@ data class VaultScanResult(
     val allPaths: List<VaultPath>,
 )
 
+data class VaultDirectEntries(
+    val folderPaths: List<String> = emptyList(),
+    val attachmentFiles: List<VaultFileEntry> = emptyList(),
+)
+
 class VaultStorage(
     private val dispatchers: AppDispatchers = AppDispatchers(),
 ) {
@@ -73,6 +78,64 @@ class VaultStorage(
         )
 
         VaultScanResult(markdownFiles = markdownFiles, allPaths = allPaths)
+    }
+
+    suspend fun listDirectEntries(
+        vaultRoot: File,
+        folderPath: String,
+    ): VaultDirectEntries = withContext(dispatchers.io) {
+        val targetDir = if (folderPath.isEmpty()) {
+            vaultRoot.canonicalFile
+        } else {
+            val rel = VaultPath.ofOrNull(folderPath) ?: return@withContext VaultDirectEntries()
+            rel.resolveIn(vaultRoot)
+        }
+        if (!targetDir.exists() || !targetDir.isDirectory) {
+            return@withContext VaultDirectEntries()
+        }
+
+        val rootPath = vaultRoot.canonicalFile.toPath()
+        val dirPath = targetDir.toPath()
+        val folders = ArrayList<String>()
+        val attachments = ArrayList<VaultFileEntry>()
+
+        try {
+            Files.list(dirPath).use { stream ->
+                val iterator = stream.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    val name = entry.fileName?.toString().orEmpty()
+                    if (name.isEmpty() || name.startsWith('.')) continue
+
+                    val attrs = try {
+                        Files.readAttributes(entry, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: IOException) {
+                        continue
+                    }
+
+                    val relative = rootPath.relativize(entry).toString()
+                    val vaultPath = VaultPath.ofOrNull(relative) ?: continue
+                    when {
+                        attrs.isDirectory -> folders.add(vaultPath.value)
+                        attrs.isRegularFile && !vaultPath.isMarkdown -> {
+                            attachments.add(
+                                VaultFileEntry(
+                                    path = vaultPath,
+                                    lastModified = attrs.lastModifiedTime().toMillis(),
+                                    fileSize = attrs.size(),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            return@withContext VaultDirectEntries()
+        }
+
+        folders.sortBy { it.lowercase() }
+        attachments.sortBy { it.path.name.lowercase() }
+        VaultDirectEntries(folderPaths = folders, attachmentFiles = attachments)
     }
 
     suspend fun stat(vaultRoot: File, path: VaultPath): VaultFileEntry? = withContext(dispatchers.io) {

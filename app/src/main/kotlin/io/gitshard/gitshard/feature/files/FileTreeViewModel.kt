@@ -3,11 +3,19 @@ package io.gitshard.gitshard.feature.files
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.VaultLockManager
+import io.gitshard.gitshard.core.VaultMutation
+import io.gitshard.gitshard.core.VaultMutationKind
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
+import io.gitshard.gitshard.data.VaultDirectEntries
+import io.gitshard.gitshard.data.VaultFileEntry
 import io.gitshard.gitshard.data.VaultIndexer
+import io.gitshard.gitshard.data.VaultStorage
+import io.gitshard.gitshard.data.db.dao.FolderNoteCount
 import io.gitshard.gitshard.data.db.dao.NoteDao
 import io.gitshard.gitshard.data.db.entity.NoteEntity
+import io.gitshard.gitshard.data.prefs.NoteConfigStore
 import io.gitshard.gitshard.data.prefs.VaultConfig
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
@@ -24,12 +32,17 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -39,9 +52,11 @@ data class FolderRow(
     val noteCount: Int,
 )
 
-data class FolderListing(
-    val folders: List<FolderRow>,
-    val notes: List<NoteEntity>,
+data class AttachmentRow(
+    val path: VaultPath,
+    val name: String,
+    val extension: String,
+    val fileSize: Long,
 )
 
 data class FileTreeUiState(
@@ -51,6 +66,7 @@ data class FileTreeUiState(
     val currentFolder: String = "",
     val folders: List<FolderRow> = emptyList(),
     val notes: List<NoteEntity> = emptyList(),
+    val attachments: List<AttachmentRow> = emptyList(),
     val totalNoteCount: Int = 0,
     val isIndexing: Boolean = false,
     val syncState: VaultSyncState = VaultSyncState.Idle,
@@ -64,7 +80,11 @@ sealed interface FileTreeEvent {
 @OptIn(ExperimentalCoroutinesApi::class)
 class FileTreeViewModel internal constructor(
     private val vaultRegistry: VaultRegistryStore,
-    private val observeAllNotes: (vaultId: String) -> Flow<List<NoteEntity>>,
+    private val observeNotesInFolder: (vaultId: String, folderPath: String) -> Flow<List<NoteEntity>>,
+    private val observeFolderNoteCounts: (vaultId: String) -> Flow<List<FolderNoteCount>>,
+    private val listDirectEntries: suspend (vaultRoot: File, folderPath: String) -> VaultDirectEntries,
+    private val readShowUnsupportedFiles: suspend (vaultRoot: File) -> Boolean,
+    private val vaultMutations: Flow<VaultMutation>,
     private val syncVaultIndex: suspend (vaultId: String, vaultRoot: File) -> Unit,
     private val noteService: NoteService,
     private val syncCoordinator: VaultSyncCoordinator,
@@ -74,49 +94,143 @@ class FileTreeViewModel internal constructor(
     constructor(
         vaultRegistry: VaultRegistryStore,
         noteDao: NoteDao,
+        storage: VaultStorage,
+        noteConfigStore: NoteConfigStore,
+        lockManager: VaultLockManager,
         indexer: VaultIndexer,
         noteService: NoteService,
         syncCoordinator: VaultSyncCoordinator,
         dispatchers: AppDispatchers = AppDispatchers(),
     ) : this(
         vaultRegistry = vaultRegistry,
-        observeAllNotes = noteDao::observeAllNotes,
+        observeNotesInFolder = noteDao::observeNotesInFolder,
+        observeFolderNoteCounts = noteDao::observeFolderNoteCounts,
+        listDirectEntries = storage::listDirectEntries,
+        readShowUnsupportedFiles = { root -> noteConfigStore.readAppConfig(root).showUnsupportedFiles },
+        vaultMutations = lockManager.mutations,
         syncVaultIndex = { id, root -> indexer.syncWithDisk(id, root) },
         noteService = noteService,
         syncCoordinator = syncCoordinator,
         dispatchers = dispatchers,
     )
 
+    private data class DiskSnapshot(
+        val vaultId: String?,
+        val folder: String,
+        val entries: VaultDirectEntries,
+        val showUnsupportedFiles: Boolean,
+    )
+
     private data class FolderListingSnapshot(
         val vaultId: String?,
         val folder: String,
-        val listing: FolderListing,
+        val folders: List<FolderRow>,
+        val notes: List<NoteEntity>,
+        val attachments: List<AttachmentRow>,
         val totalNoteCount: Int,
     )
 
     private val currentFolder = MutableStateFlow("")
     private val isIndexing = MutableStateFlow(false)
+    private val diskRefreshTick = MutableStateFlow(0L)
     private val _events = Channel<FileTreeEvent>(Channel.BUFFERED)
     val events: Flow<FileTreeEvent> = _events.receiveAsFlow()
 
     private val activeVaultFlow = vaultRegistry.activeVault
+    private val activeVaultByIdFlow = activeVaultFlow.distinctUntilChangedBy { it?.id to it?.rootPath }
 
-    private val notesByVaultFlow = activeVaultFlow
-        .flatMapLatest { vault ->
-            if (vault == null) flowOf(null to emptyList()) else observeAllNotes(vault.id).map { vault.id to it }
+    private val folderCountsFlow = activeVaultByIdFlow.flatMapLatest { vault ->
+        if (vault == null) {
+            flowOf(null to emptyList())
+        } else {
+            observeFolderNoteCounts(vault.id)
+                .distinctUntilChanged()
+                .map { vault.id to it }
         }
+    }
+
+    private val notesInFolderFlow = combine(activeVaultByIdFlow, currentFolder) { vault, folder ->
+        vault to folder
+    }
         .distinctUntilChanged()
+        .flatMapLatest { (vault, folder) ->
+            if (vault == null) {
+                flowOf(Triple(null, "", emptyList()))
+            } else {
+                observeNotesInFolder(vault.id, folder)
+                    .distinctUntilChanged()
+                    .map { Triple(vault.id, folder, it) }
+            }
+        }
 
-    private val listingFlow = combine(notesByVaultFlow, currentFolder) { (vaultId, allNotes), folder ->
-        FolderListingSnapshot(
-            vaultId = vaultId,
-            folder = folder,
-            listing = buildFolderListing(allNotes, folder),
-            totalNoteCount = allNotes.size,
+    private val diskEntriesFlow = combine(
+        activeVaultByIdFlow,
+        currentFolder,
+        diskRefreshTick,
+    ) { vault, folder, _ ->
+        vault to folder
+    }.flatMapLatest { (vault, folder) ->
+        if (vault == null) {
+            flowOf(
+                DiskSnapshot(
+                    vaultId = null,
+                    folder = "",
+                    entries = VaultDirectEntries(),
+                    showUnsupportedFiles = false,
+                ),
+            )
+        } else {
+            val triggers = merge(
+                flowOf(Unit),
+                vaultMutations
+                    .filter { it.vaultId == vault.id && it.kind != VaultMutationKind.CONTENT }
+                    .map { },
+                syncCoordinator.externalChanges.filter { it.vaultId == vault.id }.map { },
+            )
+            triggers.mapLatest {
+                val entries = listDirectEntries(vault.rootDir, folder)
+                val showUnsupported = readShowUnsupportedFiles(vault.rootDir)
+                DiskSnapshot(
+                    vaultId = vault.id,
+                    folder = folder,
+                    entries = entries,
+                    showUnsupportedFiles = showUnsupported,
+                )
+            }
+        }
+    }
+
+    private val listingFlow = combine(
+        folderCountsFlow,
+        notesInFolderFlow,
+        diskEntriesFlow,
+    ) { (countsVaultId, folderCounts), (notesVaultId, notesFolder, directNotes), diskSnapshot ->
+        if (countsVaultId != notesVaultId ||
+            diskSnapshot.vaultId != notesVaultId ||
+            diskSnapshot.folder != notesFolder
+        ) {
+            return@combine null
+        }
+        val folders = buildFolderRows(
+            folderCounts = folderCounts,
+            diskFolderPaths = diskSnapshot.entries.folderPaths,
+            currentFolder = notesFolder,
         )
-    }.flowOn(dispatchers.default)
+        val attachments = filterAttachments(
+            files = diskSnapshot.entries.attachmentFiles,
+            showUnsupportedFiles = diskSnapshot.showUnsupportedFiles,
+        )
+        FolderListingSnapshot(
+            vaultId = notesVaultId,
+            folder = notesFolder,
+            folders = folders,
+            notes = directNotes,
+            attachments = attachments,
+            totalNoteCount = folderCounts.sumOf { it.noteCount },
+        )
+    }.filterNotNull().flowOn(dispatchers.default)
 
-    private val syncStateFlow = activeVaultFlow.flatMapLatest { vault ->
+    private val syncStateFlow = activeVaultByIdFlow.flatMapLatest { vault ->
         if (vault == null) flowOf(VaultSyncState.Idle) else syncCoordinator.observeState(vault.id)
     }
 
@@ -134,8 +248,9 @@ class FileTreeViewModel internal constructor(
             vaults = registry.vaults,
             activeVault = registry.activeVault,
             currentFolder = matched?.folder.orEmpty(),
-            folders = matched?.listing?.folders.orEmpty(),
-            notes = matched?.listing?.notes.orEmpty(),
+            folders = matched?.folders.orEmpty(),
+            notes = matched?.notes.orEmpty(),
+            attachments = matched?.attachments.orEmpty(),
             totalNoteCount = matched?.totalNoteCount ?: 0,
             isIndexing = indexing || isListingPending,
             syncState = syncState,
@@ -148,14 +263,12 @@ class FileTreeViewModel internal constructor(
 
     init {
         viewModelScope.launch {
-            activeVaultFlow
-                .distinctUntilChangedBy { it?.id }
-                .collectLatest { vault ->
-                    currentFolder.value = ""
-                    if (vault != null) {
-                        reindexActiveVault(vault)
-                    }
+            activeVaultByIdFlow.collectLatest { vault ->
+                currentFolder.value = ""
+                if (vault != null) {
+                    reindexActiveVault(vault)
                 }
+            }
         }
     }
 
@@ -241,6 +354,11 @@ class FileTreeViewModel internal constructor(
         }
     }
 
+    fun openAttachment(attachment: AttachmentRow) {
+        val extLabel = attachment.extension.takeIf { it.isNotEmpty() }?.let { ".$it" } ?: "these"
+        _events.trySend(FileTreeEvent.ShowMessage("Preview for $extLabel files is not supported yet"))
+    }
+
     fun syncNow() {
         val vault = uiState.value.activeVault ?: return
         viewModelScope.launch {
@@ -260,6 +378,7 @@ class FileTreeViewModel internal constructor(
         isIndexing.value = true
         try {
             syncVaultIndex(vault.id, vault.rootDir)
+            diskRefreshTick.update { it + 1 }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -271,6 +390,13 @@ class FileTreeViewModel internal constructor(
 }
 
 private val ILLEGAL_RENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
+
+private val SUPPORTED_ATTACHMENT_EXTENSIONS = setOf(
+    "canvas", "base", "pdf",
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif",
+    "mp3", "wav", "m4a", "ogg", "flac", "3gp",
+    "mp4", "webm", "mov", "mkv", "ogv",
+)
 
 internal fun resolveRenameTarget(folderPath: String, rawNewName: String): VaultPath? {
     val trimmed = rawNewName.trim()
@@ -284,31 +410,25 @@ internal fun resolveRenameTarget(folderPath: String, rawNewName: String): VaultP
     return candidate.takeUnless { it.isHidden }
 }
 
-internal fun buildFolderListing(
-    allNotes: List<NoteEntity>,
+internal fun buildFolderRows(
+    folderCounts: List<FolderNoteCount>,
+    diskFolderPaths: List<String>,
     currentFolder: String,
-): FolderListing {
+): List<FolderRow> {
     val prefix = if (currentFolder.isEmpty()) "" else "$currentFolder/"
     val childFolderCounts = LinkedHashMap<String, Int>()
-    val directNotes = ArrayList<NoteEntity>()
 
-    for (note in allNotes) {
-        when {
-            note.folderPath == currentFolder -> directNotes.add(note)
-            prefix.isEmpty() && note.folderPath.isNotEmpty() -> {
-                val topFolder = note.folderPath.substringBefore('/')
-                childFolderCounts[topFolder] = (childFolderCounts[topFolder] ?: 0) + 1
-            }
-            prefix.isNotEmpty() && note.folderPath.startsWith(prefix) -> {
-                val remainder = note.folderPath.removePrefix(prefix)
-                val nextSegment = remainder.substringBefore('/')
-                val fullPath = "$prefix$nextSegment"
-                childFolderCounts[fullPath] = (childFolderCounts[fullPath] ?: 0) + 1
-            }
-        }
+    for (folderPath in diskFolderPaths) {
+        val directChild = extractDirectChildFolder(folderPath, prefix) ?: continue
+        childFolderCounts.putIfAbsent(directChild, 0)
     }
 
-    val folders = childFolderCounts.entries
+    for ((folderPath, noteCount) in folderCounts) {
+        val directChild = extractDirectChildFolder(folderPath, prefix) ?: continue
+        childFolderCounts[directChild] = (childFolderCounts[directChild] ?: 0) + noteCount
+    }
+
+    return childFolderCounts.entries
         .map { (fullPath, count) ->
             FolderRow(
                 name = fullPath.substringAfterLast('/'),
@@ -317,11 +437,31 @@ internal fun buildFolderListing(
             )
         }
         .sortedBy { it.name.lowercase() }
-
-    directNotes.sortWith(
-        compareByDescending<NoteEntity> { it.lastModified }
-            .thenBy { it.title.lowercase() },
-    )
-
-    return FolderListing(folders = folders, notes = directNotes)
 }
+
+private fun extractDirectChildFolder(folderPath: String, prefix: String): String? = when {
+    prefix.isEmpty() && folderPath.isNotEmpty() -> folderPath.substringBefore('/')
+    prefix.isNotEmpty() && folderPath.startsWith(prefix) -> {
+        val remainder = folderPath.removePrefix(prefix)
+        if (remainder.isEmpty()) null else "$prefix${remainder.substringBefore('/')}"
+    }
+    else -> null
+}
+
+internal fun filterAttachments(
+    files: List<VaultFileEntry>,
+    showUnsupportedFiles: Boolean,
+): List<AttachmentRow> = files
+    .asSequence()
+    .filter { entry ->
+        showUnsupportedFiles || entry.path.extension in SUPPORTED_ATTACHMENT_EXTENSIONS
+    }
+    .map { entry ->
+        AttachmentRow(
+            path = entry.path,
+            name = entry.path.name,
+            extension = entry.path.extension,
+            fileSize = entry.fileSize,
+        )
+    }
+    .toList()

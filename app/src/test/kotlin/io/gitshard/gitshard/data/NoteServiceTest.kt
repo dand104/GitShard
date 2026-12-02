@@ -127,7 +127,7 @@ class NoteServiceTest {
         val vaultDir = tempFolder.newFolder("vault-daily-fallback")
         val dispatcher = StandardTestDispatcher(testScheduler)
         val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
-        val config = NoteConfigStore(dispatchers)
+        val config = NoteConfigStore(dispatchers = dispatchers)
         val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
         registry.upsert(VaultConfig(id = "v1", name = "Test", rootPath = vaultDir.path), setActive = true)
         val service = NoteService(
@@ -139,14 +139,14 @@ class NoteServiceTest {
             clock = fixedClock,
         )
 
-        config.updateDailyNotesConfig(vaultDir) {
+        config.updateDailyNotesConfig("v1", vaultDir) {
             it.copy(folder = "Daily", format = "YYYY-[unclosed")
         }
         val unclosedResult = service.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 28))
         assertTrue(unclosedResult.created)
         assertEquals(VaultPath.of("Daily/2026-11-28.md"), unclosedResult.path)
 
-        config.updateDailyNotesConfig(vaultDir) {
+        config.updateDailyNotesConfig("v1", vaultDir) {
             it.copy(folder = "Daily", format = "MMMMMMM")
         }
         val invalidTokenResult = service.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 29))
@@ -171,7 +171,7 @@ class NoteServiceTest {
             storage = VaultStorage(dispatchers),
             indexSingleFile = onIndexSingleFile,
             reindexPaths = { _, _, _ -> },
-            config = NoteConfigStore(dispatchers),
+            config = NoteConfigStore(dispatchers = dispatchers),
             lockManager = lockManager,
             clock = fixedClock,
             onVaultMutated = onVaultMutated,

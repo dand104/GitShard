@@ -244,4 +244,28 @@ class BaseParserTest {
             parsed.snippet,
         )
     }
+
+    @Test
+    fun `strips comments and link URLs from searchableBody while keeping link text and code blocks`() {
+        val md = """
+            See [API Guide](https://secret.example.com/v1/internal) and ![Diagram](https://cdn.example.com/img.png).
+            Visible%%hidden-secret%%word and %% whole secret block %%
+            ```kotlin
+            val endpoint = "[kept](https://code.example.com/path)"
+            ```
+            [ref]: https://ref.example.com/unused
+        """.trimIndent()
+
+        val parsed = parser.parse(md)
+
+        assertTrue("API Guide" in parsed.searchableBody)
+        assertTrue("Diagram" in parsed.searchableBody)
+        assertTrue("Visible word" in parsed.searchableBody)
+        assertTrue("https://code.example.com/path" in parsed.searchableBody)
+        assertFalse("secret.example.com" in parsed.searchableBody)
+        assertFalse("cdn.example.com" in parsed.searchableBody)
+        assertFalse("ref.example.com" in parsed.searchableBody)
+        assertFalse("hidden-secret" in parsed.searchableBody)
+        assertFalse("whole secret block" in parsed.searchableBody)
+    }
 }

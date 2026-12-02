@@ -12,12 +12,18 @@ import io.gitshard.gitshard.data.db.entity.NoteLinkEntity
 import io.gitshard.gitshard.data.db.entity.NotePropertyEntity
 import io.gitshard.gitshard.data.db.entity.NoteTagEntity
 import io.gitshard.gitshard.data.db.entity.NoteTaskEntity
+import io.gitshard.gitshard.data.db.entity.VaultIndexMetaEntity
 import kotlinx.coroutines.flow.Flow
 
 data class NoteSyncMeta(
     val path: String,
     val lastModified: Long,
     val fileSize: Long,
+)
+
+data class FolderNoteCount(
+    val folderPath: String,
+    val noteCount: Int,
 )
 
 @Dao
@@ -33,10 +39,20 @@ interface NoteDao {
         """
         SELECT * FROM notes
         WHERE vaultId = :vaultId AND folderPath = :folderPath
-        ORDER BY name COLLATE NOCASE ASC
+        ORDER BY lastModified DESC, title COLLATE NOCASE ASC
         """,
     )
     fun observeNotesInFolder(vaultId: String, folderPath: String): Flow<List<NoteEntity>>
+
+    @Query(
+        """
+        SELECT folderPath, COUNT(*) AS noteCount
+        FROM notes
+        WHERE vaultId = :vaultId
+        GROUP BY folderPath
+        """,
+    )
+    fun observeFolderNoteCounts(vaultId: String): Flow<List<FolderNoteCount>>
 
     @Query("SELECT * FROM notes WHERE vaultId = :vaultId AND path = :path")
     fun observeNote(vaultId: String, path: String): Flow<NoteEntity?>
@@ -52,6 +68,9 @@ interface NoteDao {
 
     @Query("SELECT path FROM notes WHERE vaultId = :vaultId")
     suspend fun getAllPaths(vaultId: String): List<String>
+
+    @Query("SELECT attachmentsHash FROM vault_index_meta WHERE vaultId = :vaultId")
+    suspend fun getAttachmentsHash(vaultId: String): String?
 
     @Query(
         """
@@ -151,6 +170,9 @@ interface NoteDao {
     @Upsert
     suspend fun upsertNote(note: NoteEntity)
 
+    @Upsert
+    suspend fun upsertIndexMeta(meta: VaultIndexMetaEntity)
+
     @Insert
     suspend fun insertFts(fts: NoteFtsEntity): Long
 
@@ -189,6 +211,9 @@ interface NoteDao {
 
     @Query("DELETE FROM notes WHERE vaultId = :vaultId")
     suspend fun deleteVaultNotes(vaultId: String)
+
+    @Query("DELETE FROM vault_index_meta WHERE vaultId = :vaultId")
+    suspend fun deleteVaultMeta(vaultId: String)
 
     @Transaction
     suspend fun replaceNoteIndex(
@@ -232,5 +257,6 @@ interface NoteDao {
     suspend fun deleteVaultIndex(vaultId: String) {
         deleteVaultFts(vaultId)
         deleteVaultNotes(vaultId)
+        deleteVaultMeta(vaultId)
     }
 }

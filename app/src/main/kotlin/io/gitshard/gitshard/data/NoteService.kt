@@ -1,6 +1,7 @@
 package io.gitshard.gitshard.data
 
 import io.gitshard.gitshard.core.VaultLockManager
+import io.gitshard.gitshard.core.VaultMutationKind
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.prefs.NewFileLocation
 import io.gitshard.gitshard.data.prefs.NoteConfigStore
@@ -105,7 +106,14 @@ class NoteService internal constructor(
                     return@withWorkTreeLock SaveNoteResult.Conflict(diskContent)
                 }
             }
-            SaveNoteResult.Saved(saveNoteLocked(vaultId, vault, path, content))
+            val mutationKind = if (expectedBaseContent != null) {
+                VaultMutationKind.CONTENT
+            } else {
+                VaultMutationKind.STRUCTURE
+            }
+            SaveNoteResult.Saved(
+                saveNoteLocked(vaultId, vault, path, content, mutationKind = mutationKind),
+            )
         }
         if (result is SaveNoteResult.Saved) {
             onVaultMutated(vaultId)
@@ -177,7 +185,13 @@ class NoteService internal constructor(
             val current = storage.readText(vault.rootDir, path)
             val mutation = TaskLineMutator.toggleTask(current, lineNumber, targetStatus)
             if (mutation is TaskMutationResult.Updated) {
-                saveNoteLocked(vaultId, vault, path, mutation.content)
+                saveNoteLocked(
+                    vaultId = vaultId,
+                    vault = vault,
+                    path = path,
+                    content = mutation.content,
+                    mutationKind = VaultMutationKind.CONTENT,
+                )
             }
             mutation
         }
@@ -270,9 +284,10 @@ class NoteService internal constructor(
         vault: VaultConfig,
         path: VaultPath,
         content: String,
+        mutationKind: VaultMutationKind = VaultMutationKind.STRUCTURE,
     ): VaultFileEntry {
         val entry = storage.writeText(vault.rootDir, path, content)
-        lockManager.markMutated(vaultId)
+        lockManager.markMutated(vaultId, mutationKind)
         indexSingleFile(vaultId, vault.rootDir, path, content)
         return entry
     }

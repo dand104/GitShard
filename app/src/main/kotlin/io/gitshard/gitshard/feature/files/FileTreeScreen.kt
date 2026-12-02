@@ -229,11 +229,12 @@ fun FileTreeScreen(
                 .padding(innerPadding),
         ) {
             when {
-                !state.isInitialized || (state.isIndexing && state.totalNoteCount == 0) -> {
+                !state.isInitialized ||
+                    (state.isIndexing && state.totalNoteCount == 0 && state.folders.isEmpty() && state.attachments.isEmpty()) -> {
                     LoadingIndicator(modifier = Modifier.align(Alignment.Center))
                 }
 
-                state.folders.isEmpty() && state.notes.isEmpty() -> {
+                state.folders.isEmpty() && state.notes.isEmpty() && state.attachments.isEmpty() -> {
                     EmptyFolderState(
                         isRoot = state.currentFolder.isEmpty(),
                         modifier = Modifier.align(Alignment.Center),
@@ -262,7 +263,7 @@ fun FileTreeScreen(
                             )
                         }
 
-                        if (state.folders.isNotEmpty() && state.notes.isNotEmpty()) {
+                        if (state.folders.isNotEmpty() && (state.notes.isNotEmpty() || state.attachments.isNotEmpty())) {
                             item(key = "folder_note_spacer") {
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
@@ -278,6 +279,22 @@ fun FileTreeScreen(
                                     activeVault?.let { onOpenNote(it.id, note.path) }
                                 },
                                 onLongClick = { selectedNotePathForMenu = note.path },
+                            )
+                        }
+
+                        if (state.notes.isNotEmpty() && state.attachments.isNotEmpty()) {
+                            item(key = "note_attachment_spacer") {
+                                Spacer(modifier = Modifier.height(8.dp))
+                            }
+                        }
+
+                        items(
+                            items = state.attachments,
+                            key = { "file:${it.path.value}" },
+                        ) { attachment ->
+                            AttachmentListRow(
+                                attachment = attachment,
+                                onClick = { viewModel.openAttachment(attachment) },
                             )
                         }
                     }
@@ -580,6 +597,50 @@ private fun NoteListRow(
 }
 
 @Composable
+private fun AttachmentListRow(
+    attachment: AttachmentRow,
+    onClick: () -> Unit,
+) {
+    val sizeLabel = remember(attachment.fileSize) { formatFileSize(attachment.fileSize) }
+
+    Surface(
+        onClick = onClick,
+        color = Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = GitShardIcons.Attachment,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Text(
+                text = attachment.name,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = sizeLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun EmptyFolderState(
     isRoot: Boolean,
     modifier: Modifier = Modifier,
@@ -774,4 +835,10 @@ private fun formatShortDate(epochMillis: Long): String {
             cachedShortDateFormatter = locale to it
         }
     return formatter.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
+}
+
+private fun formatFileSize(bytes: Long): String = when {
+    bytes < 1_024L -> "$bytes B"
+    bytes < 1_024L * 1_024L -> "${bytes / 1_024L} KB"
+    else -> String.format(Locale.getDefault(), "%.1f MB", bytes / (1_024.0 * 1_024.0))
 }

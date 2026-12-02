@@ -72,11 +72,12 @@ class BaseParser {
         val title = titleFromYaml ?: headings.firstOrNull { it.level == 1 }?.text
 
         val snippet = buildSnippet(body, commentRanges)
+        val searchableBody = buildSearchableBody(body, commentRanges, astPass.searchableDropRanges)
 
         return ParsedNote(
             title = title,
             snippet = snippet,
-            searchableBody = body,
+            searchableBody = searchableBody,
             frontmatter = frontmatter,
             headings = headings,
             links = links,
@@ -91,6 +92,7 @@ class BaseParser {
         bodyOffset: Int,
         lineIndex: LineIndex,
         excludedRanges: MutableList<IntRange>,
+        searchableDropRanges: MutableList<IntRange>,
         headings: MutableList<Pair<Int, NoteHeading>>,
         tasks: MutableList<RawTask>,
     ) {
@@ -100,12 +102,32 @@ class BaseParser {
             MarkdownElementTypes.CODE_SPAN,
             MarkdownElementTypes.HTML_BLOCK,
             MarkdownTokenTypes.HTML_TAG,
-            MarkdownElementTypes.LINK_DESTINATION,
             MarkdownElementTypes.AUTOLINK,
             GFMTokenTypes.GFM_AUTOLINK,
                 -> {
                 excludedRanges.add(node.startOffset until node.endOffset)
                 return
+            }
+
+            MarkdownElementTypes.LINK_DESTINATION -> {
+                val range = node.startOffset until node.endOffset
+                excludedRanges.add(range)
+                searchableDropRanges.add(range)
+                return
+            }
+
+            MarkdownElementTypes.IMAGE -> {
+                if (node.startOffset < body.length && body[node.startOffset] == '!') {
+                    searchableDropRanges.add(node.startOffset..node.startOffset)
+                }
+            }
+
+            MarkdownElementTypes.INLINE_LINK -> {
+                val linkText = node.children.firstOrNull { it.type == MarkdownElementTypes.LINK_TEXT }
+                if (linkText != null && linkText.endOffset - linkText.startOffset >= 2) {
+                    searchableDropRanges.add(linkText.startOffset..linkText.startOffset)
+                    searchableDropRanges.add((linkText.endOffset - 1) until node.endOffset)
+                }
             }
 
             MarkdownElementTypes.ATX_1,
@@ -128,7 +150,16 @@ class BaseParser {
         }
 
         for (child in node.children) {
-            collectFromAst(child, body, bodyOffset, lineIndex, excludedRanges, headings, tasks)
+            collectFromAst(
+                node = child,
+                body = body,
+                bodyOffset = bodyOffset,
+                lineIndex = lineIndex,
+                excludedRanges = excludedRanges,
+                searchableDropRanges = searchableDropRanges,
+                headings = headings,
+                tasks = tasks,
+            )
         }
     }
 
@@ -251,6 +282,7 @@ class BaseParser {
     private data class BodyAstPass(
         val astExcluded: List<IntRange>,
         val commentRanges: List<IntRange>,
+        val searchableDropRanges: List<IntRange>,
         val headings: List<Pair<Int, NoteHeading>>,
         val tasks: List<RawTask>,
     )
@@ -269,6 +301,7 @@ class BaseParser {
             val root = MarkdownParser(flavour, true, CancellationToken.NonCancellable)
                 .buildMarkdownTreeFromString(astBody as CharSequence)
             val excludedRanges = ArrayList<IntRange>()
+            val searchableDropRanges = ArrayList<IntRange>()
             val rawHeadings = ArrayList<Pair<Int, NoteHeading>>()
             val rawTasks = ArrayList<RawTask>()
 
@@ -278,13 +311,14 @@ class BaseParser {
                 bodyOffset = bodyOffset,
                 lineIndex = lineIndex,
                 excludedRanges = excludedRanges,
+                searchableDropRanges = searchableDropRanges,
                 headings = rawHeadings,
                 tasks = rawTasks,
             )
 
             val astExcluded = mergeRanges(excludedRanges)
             if (searchFrom >= body.length || body.indexOf("%%", searchFrom) < 0) {
-                return BodyAstPass(astExcluded, commentRanges, rawHeadings, rawTasks)
+                return BodyAstPass(astExcluded, commentRanges, searchableDropRanges, rawHeadings, rawTasks)
             }
 
             val newComments = ArrayList<IntRange>()
@@ -310,7 +344,7 @@ class BaseParser {
             }
 
             if (newComments.isEmpty()) {
-                return BodyAstPass(astExcluded, commentRanges, rawHeadings, rawTasks)
+                return BodyAstPass(astExcluded, commentRanges, searchableDropRanges, rawHeadings, rawTasks)
             }
 
             commentRanges.addAll(newComments)
@@ -558,6 +592,38 @@ class BaseParser {
                 value.split(YAML_TAG_DELIMITERS).map { it.trim() }.filter { it.isNotEmpty() }.forEach(tags::add)
             }
         }
+    }
+
+    private fun buildSearchableBody(
+        body: String,
+        commentRanges: List<IntRange>,
+        linkDropRanges: List<IntRange>,
+    ): String {
+        if (body.isEmpty() || (commentRanges.isEmpty() && linkDropRanges.isEmpty())) {
+            return body
+        }
+        val dropped = mergeRanges(commentRanges + linkDropRanges)
+        val out = StringBuilder(body.length)
+        var cursor = 0
+
+        for (range in dropped) {
+            val start = range.first.coerceIn(cursor, body.length)
+            val endExclusive = (range.last + 1).coerceIn(start, body.length)
+            if (start > cursor) {
+                out.append(body, cursor, start)
+            }
+            if (start > 0 && endExclusive < body.length &&
+                body[start - 1].isLetterOrDigit() &&
+                body[endExclusive].isLetterOrDigit()
+            ) {
+                out.append(' ')
+            }
+            cursor = endExclusive
+        }
+        if (cursor < body.length) {
+            out.append(body, cursor, body.length)
+        }
+        return out.toString()
     }
 
     private fun buildSnippet(body: String, commentRanges: List<IntRange>): String {

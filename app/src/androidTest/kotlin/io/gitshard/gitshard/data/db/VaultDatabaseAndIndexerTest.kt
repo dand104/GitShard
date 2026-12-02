@@ -155,7 +155,7 @@ class VaultDatabaseAndIndexerTest {
         assertTrue(toggle is TaskMutationResult.Updated && toggle.isCompleted)
         assertEquals(0, db.taskDao().observeOpenTaskCount("v1").first())
 
-        config.updateDailyNotesConfig(vaultDir) {
+        config.updateDailyNotesConfig("v1", vaultDir) {
             it.copy(folder = "Daily", format = "YYYY-MM-DD", template = "Templates/Daily")
         }
         storage.writeText(vaultDir, VaultPath.of("Templates/Daily.md"), "# {{title}}\nCreated {{time}}\n")
@@ -283,7 +283,7 @@ class VaultDatabaseAndIndexerTest {
         val sanitized = noteService.createNote("v1", "../a:b?*")
         assertEquals(VaultPath.of("a b.md"), sanitized)
 
-        config.updateDailyNotesConfig(vaultDir) {
+        config.updateDailyNotesConfig("v1", vaultDir) {
             it.copy(folder = "Daily", format = "YYYY/MM/DD", template = "Templates/Missing")
         }
         val nestedDaily = noteService.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 25))
@@ -291,7 +291,7 @@ class VaultDatabaseAndIndexerTest {
         assertEquals(VaultPath.of("Daily/2026/11/25.md"), nestedDaily.path)
         assertEquals("# 25\n\n", noteService.readNote("v1", nestedDaily.path))
 
-        config.updateDailyNotesConfig(vaultDir) {
+        config.updateDailyNotesConfig("v1", vaultDir) {
             it.copy(folder = "../..", format = "../../..", template = "")
         }
         val fallbackDaily = noteService.openOrCreateDailyNote("v1", LocalDate.of(2026, 11, 25))

@@ -46,7 +46,6 @@ class AppContainer(context: Context) {
         cipher = KeystoreCipher(),
         dispatchers = dispatchers,
     )
-    val noteConfigStore: NoteConfigStore = NoteConfigStore(dispatchers)
 
     val appSettings: StateFlow<AppSettings> = appPreferences.settings.stateIn(
         scope = appScope,
@@ -83,6 +82,12 @@ class AppContainer(context: Context) {
         dispatchers = dispatchers,
     )
 
+    val noteConfigStore: NoteConfigStore = NoteConfigStore(
+        lockManager = vaultLockManager,
+        dispatchers = dispatchers,
+        onVaultMutated = { vaultId -> syncCoordinator.scheduleDebouncedSync(vaultId) },
+    )
+
     val noteService: NoteService = NoteService(
         vaultRegistry = vaultRegistry,
         storage = vaultStorage,
@@ -110,6 +115,9 @@ class AppContainer(context: Context) {
     fun fileTreeViewModel(): FileTreeViewModel = FileTreeViewModel(
         vaultRegistry = vaultRegistry,
         noteDao = database.noteDao(),
+        storage = vaultStorage,
+        noteConfigStore = noteConfigStore,
+        lockManager = vaultLockManager,
         indexer = vaultIndexer,
         noteService = noteService,
         syncCoordinator = syncCoordinator,

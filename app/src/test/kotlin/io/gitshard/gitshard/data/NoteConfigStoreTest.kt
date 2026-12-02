@@ -1,6 +1,7 @@
 package io.gitshard.gitshard.data
 
 import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.data.prefs.NewFileLocation
 import io.gitshard.gitshard.data.prefs.NoteConfigStore
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +31,7 @@ class NoteConfigStoreTest {
     @Test
     fun `preserves unknown desktop keys and only patches modified fields`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val store = NoteConfigStore(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val store = NoteConfigStore(dispatchers = AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
         val vaultRoot = tempFolder.newFolder("vault")
         val appJson = File(vaultRoot, ".obsidian/app.json").apply {
             parentFile?.mkdirs()
@@ -45,7 +46,7 @@ class NoteConfigStoreTest {
             )
         }
 
-        store.updateAppConfig(vaultRoot) {
+        store.updateAppConfig("v1", vaultRoot) {
             it.copy(
                 newFileLocation = NewFileLocation.FOLDER,
                 newFileFolderPath = "Inbox",
@@ -67,14 +68,14 @@ class NoteConfigStoreTest {
     @Test
     fun `returns sensible defaults when obsidian folder is absent and writes daily notes config`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val store = NoteConfigStore(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val store = NoteConfigStore(dispatchers = AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
         val vaultRoot = tempFolder.newFolder("fresh-vault")
 
         val initial = store.readDailyNotesConfig(vaultRoot)
         assertEquals("YYYY-MM-DD", initial.format)
         assertEquals("", initial.folder)
 
-        store.updateDailyNotesConfig(vaultRoot) {
+        store.updateDailyNotesConfig("v1", vaultRoot) {
             it.copy(folder = "Daily", template = "Templates/Daily")
         }
 
@@ -86,20 +87,20 @@ class NoteConfigStoreTest {
     @Test(expected = Exception::class)
     fun `refuses to silently overwrite corrupted obsidian json on update`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val store = NoteConfigStore(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val store = NoteConfigStore(dispatchers = AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
         val vaultRoot = tempFolder.newFolder("broken-vault")
         File(vaultRoot, ".obsidian/app.json").apply {
             parentFile?.mkdirs()
             writeText("{ not valid json")
         }
 
-        store.updateAppConfig(vaultRoot) { it.copy(strictLineBreaks = true) }
+        store.updateAppConfig("v1", vaultRoot) { it.copy(strictLineBreaks = true) }
     }
 
     @Test
     fun `blocks overlapping updateConfig on same file until first write finishes`() = runBlocking {
         val store = NoteConfigStore(
-            AppDispatchers(io = Dispatchers.IO, default = Dispatchers.Default, main = Dispatchers.Unconfined),
+            dispatchers = AppDispatchers(io = Dispatchers.IO, default = Dispatchers.Default, main = Dispatchers.Unconfined),
         )
         val vaultRoot = tempFolder.newFolder("concurrent-config")
         val firstEntered = CountDownLatch(1)
@@ -107,7 +108,7 @@ class NoteConfigStoreTest {
         val secondEntered = CountDownLatch(1)
 
         val job1 = async(Dispatchers.IO) {
-            store.updateAppConfig(vaultRoot) { cfg ->
+            store.updateAppConfig("v1", vaultRoot) { cfg ->
                 firstEntered.countDown()
                 assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
                 cfg.copy(newFileLocation = NewFileLocation.FOLDER, newFileFolderPath = "Inbox")
@@ -116,7 +117,7 @@ class NoteConfigStoreTest {
         assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
 
         val job2 = async(Dispatchers.IO) {
-            store.updateAppConfig(vaultRoot) { cfg ->
+            store.updateAppConfig("v1", vaultRoot) { cfg ->
                 secondEntered.countDown()
                 cfg.copy(strictLineBreaks = true, useMarkdownLinks = true)
             }
@@ -132,5 +133,26 @@ class NoteConfigStoreTest {
         assertEquals("Inbox", finalConfig.newFileFolderPath)
         assertTrue(finalConfig.strictLineBreaks)
         assertTrue(finalConfig.useMarkdownLinks)
+    }
+
+    @Test
+    fun `updateAppConfig acquires workTreeLock marks mutation and invokes callback only on actual change`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val lockManager = VaultLockManager()
+        val mutatedVaults = ArrayList<String>()
+        val store = NoteConfigStore(
+            lockManager = lockManager,
+            dispatchers = AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher),
+            onVaultMutated = mutatedVaults::add,
+        )
+        val vaultRoot = tempFolder.newFolder("locked-config")
+
+        store.updateAppConfig("v1", vaultRoot) { it }
+        assertEquals(0L, lockManager.mutationVersion("v1"))
+        assertTrue(mutatedVaults.isEmpty())
+
+        store.updateAppConfig("v1", vaultRoot) { it.copy(showUnsupportedFiles = true) }
+        assertEquals(1L, lockManager.mutationVersion("v1"))
+        assertEquals(listOf("v1"), mutatedVaults)
     }
 }

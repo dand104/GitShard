@@ -11,6 +11,7 @@ import io.gitshard.gitshard.data.db.entity.NoteLinkEntity
 import io.gitshard.gitshard.data.db.entity.NotePropertyEntity
 import io.gitshard.gitshard.data.db.entity.NoteTagEntity
 import io.gitshard.gitshard.data.db.entity.NoteTaskEntity
+import io.gitshard.gitshard.data.db.entity.VaultIndexMetaEntity
 import io.gitshard.gitshard.markdown.BaseParser
 import io.gitshard.gitshard.markdown.LinkResolution
 import io.gitshard.gitshard.markdown.VaultPathIndex
@@ -19,6 +20,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 data class IndexSyncReport(
@@ -46,20 +48,22 @@ class VaultIndexer(
                 val scan = storage.scanVault(vaultRoot)
                 val diskAllPaths = scan.allPaths.toHashSet()
                 val previousAllPaths = cachedPathsByVault[vaultId]
-                val pathSetChanged = previousAllPaths == null || previousAllPaths != diskAllPaths
+                val currentAttachmentsHash = computeAttachmentsHash(diskAllPaths)
+                val storedAttachmentsHash = noteDao.getAttachmentsHash(vaultId)
+                val attachmentsHashChanged = storedAttachmentsHash != currentAttachmentsHash
 
                 val existingByPath = noteDao.getSyncMeta(vaultId).associateBy { it.path }
                 val diskByPath = scan.markdownFiles.associateBy { it.path.value }
 
                 val deletedPaths = existingByPath.keys.filter { it !in diskByPath }
                 val changedEntries = ArrayList<VaultFileEntry>()
-                var addedCount = 0
+                val addedMarkdownPaths = ArrayList<VaultPath>()
                 var unchangedCount = 0
 
                 for (entry in scan.markdownFiles) {
                     val cached = existingByPath[entry.path.value]
                     if (cached == null) {
-                        addedCount++
+                        addedMarkdownPaths.add(entry.path)
                         changedEntries.add(entry)
                     } else if (cached.lastModified != entry.lastModified || cached.fileSize != entry.fileSize) {
                         changedEntries.add(entry)
@@ -73,14 +77,42 @@ class VaultIndexer(
                     val content = storage.readTextOrNull(vaultRoot, entry.path) ?: return@mapNotNull null
                     prepareNoteData(vaultId, entry, content, pathIndex)
                 }
-                val shouldReconcileLinks = addedCount > 0 || deletedPaths.isNotEmpty() || pathSetChanged
+
+                val reconcileMode = when {
+                    previousAllPaths == null -> {
+                        when {
+                            existingByPath.isEmpty() -> LinkReconcileMode.None
+                            attachmentsHashChanged -> LinkReconcileMode.Full
+                            else -> {
+                                val delta = LinkedHashSet<VaultPath>(addedMarkdownPaths.size + deletedPaths.size).apply {
+                                    addAll(addedMarkdownPaths)
+                                    deletedPaths.mapNotNullTo(this, VaultPath::ofOrNull)
+                                }
+                                if (delta.isEmpty()) LinkReconcileMode.None else LinkReconcileMode.Targeted(delta)
+                            }
+                        }
+                    }
+                    else -> {
+                        val delta = LinkedHashSet<VaultPath>()
+                        for (path in diskAllPaths) {
+                            if (path !in previousAllPaths) delta.add(path)
+                        }
+                        for (path in previousAllPaths) {
+                            if (path !in diskAllPaths) delta.add(path)
+                        }
+                        delta.addAll(addedMarkdownPaths)
+                        deletedPaths.mapNotNullTo(delta, VaultPath::ofOrNull)
+                        if (delta.isEmpty()) LinkReconcileMode.None else LinkReconcileMode.Targeted(delta)
+                    }
+                }
 
                 val relinkedCount = commitBatch(
                     vaultId = vaultId,
                     toDelete = deletedPaths,
                     prepared = prepared,
                     pathIndex = pathIndex,
-                    reconcileLinks = shouldReconcileLinks,
+                    reconcileMode = reconcileMode,
+                    attachmentsHashToPersist = if (attachmentsHashChanged) currentAttachmentsHash else null,
                 )
                 cachedPathsByVault[vaultId] = diskAllPaths.toMutableSet()
 
@@ -108,17 +140,24 @@ class VaultIndexer(
         val pathIndex = VaultPathIndex(nextPaths)
 
         if (!path.isMarkdown) {
-            val relinked = if (wasCold || cacheMutated) {
-                commitBatch(
-                    vaultId = vaultId,
-                    toDelete = emptyList(),
-                    prepared = emptyList(),
-                    pathIndex = pathIndex,
-                    reconcileLinks = true,
-                )
+            val reconcileMode = if (wasCold || cacheMutated) {
+                LinkReconcileMode.Targeted(setOf(path))
             } else {
-                0
+                LinkReconcileMode.None
             }
+            val attachmentsHashToPersist = if (!wasCold && cacheMutated) {
+                computeAttachmentsHash(nextPaths)
+            } else {
+                null
+            }
+            val relinked = commitBatch(
+                vaultId = vaultId,
+                toDelete = emptyList(),
+                prepared = emptyList(),
+                pathIndex = pathIndex,
+                reconcileMode = reconcileMode,
+                attachmentsHashToPersist = attachmentsHashToPersist,
+            )
             cachedPathsByVault[vaultId] = nextPaths
             return@withVaultLock IndexSyncReport(relinkedCount = relinked)
         }
@@ -134,7 +173,7 @@ class VaultIndexer(
                 toDelete = listOf(path.value),
                 prepared = emptyList(),
                 pathIndex = pathIndex,
-                reconcileLinks = true,
+                reconcileMode = LinkReconcileMode.Targeted(setOf(path)),
             )
             cachedPathsByVault[vaultId] = nextPaths
             return@withVaultLock IndexSyncReport(deletedCount = 1, relinkedCount = relinked)
@@ -143,12 +182,17 @@ class VaultIndexer(
         val content = knownContent ?: storage.readTextOrNull(vaultRoot, path)
         ?: return@withVaultLock IndexSyncReport()
         val prepared = prepareNoteData(vaultId, entry, content, pathIndex)
+        val reconcileMode = if (!existedInDb || cacheMutated) {
+            LinkReconcileMode.Targeted(setOf(path))
+        } else {
+            LinkReconcileMode.None
+        }
         val relinked = commitBatch(
             vaultId = vaultId,
             toDelete = emptyList(),
             prepared = listOf(prepared),
             pathIndex = pathIndex,
-            reconcileLinks = !existedInDb || cacheMutated,
+            reconcileMode = reconcileMode,
         )
         cachedPathsByVault[vaultId] = nextPaths
 
@@ -166,13 +210,19 @@ class VaultIndexer(
         val wasCold = !cachedPathsByVault.containsKey(vaultId)
         val nextPaths = getOrScanPathsSnapshot(vaultId, vaultRoot)
         val entriesByPath = LinkedHashMap<VaultPath, VaultFileEntry?>(visiblePaths.size)
-        var topologyChanged = wasCold
+        val changedTopology = LinkedHashSet<VaultPath>()
+        var attachmentsMutated = false
 
         for (path in visiblePaths) {
             val entry = storage.stat(vaultRoot, path)
             entriesByPath[path] = entry
             val mutated = if (entry == null) nextPaths.remove(path) else nextPaths.add(path)
-            if (mutated) topologyChanged = true
+            if (mutated || (wasCold && !path.isMarkdown)) {
+                changedTopology.add(path)
+            }
+            if (mutated && !path.isMarkdown) {
+                attachmentsMutated = true
+            }
         }
 
         val pathIndex = VaultPathIndex(nextPaths)
@@ -186,13 +236,25 @@ class VaultIndexer(
             if (entry == null) {
                 if (existed) {
                     toDelete.add(path.value)
-                    topologyChanged = true
+                    changedTopology.add(path)
                 }
             } else {
-                if (!existed) topologyChanged = true
+                if (!existed) changedTopology.add(path)
                 val content = storage.readTextOrNull(vaultRoot, path) ?: continue
                 prepared.add(prepareNoteData(vaultId, entry, content, pathIndex))
             }
+        }
+
+        val reconcileMode = if (changedTopology.isEmpty()) {
+            LinkReconcileMode.None
+        } else {
+            LinkReconcileMode.Targeted(changedTopology)
+        }
+
+        val attachmentsHashToPersist = if (!wasCold && attachmentsMutated) {
+            computeAttachmentsHash(nextPaths)
+        } else {
+            null
         }
 
         val relinked = commitBatch(
@@ -200,7 +262,8 @@ class VaultIndexer(
             toDelete = toDelete,
             prepared = prepared,
             pathIndex = pathIndex,
-            reconcileLinks = topologyChanged,
+            reconcileMode = reconcileMode,
+            attachmentsHashToPersist = attachmentsHashToPersist,
         )
         cachedPathsByVault[vaultId] = nextPaths
 
@@ -226,9 +289,16 @@ class VaultIndexer(
         toDelete: List<String>,
         prepared: List<PreparedNoteIndex>,
         pathIndex: VaultPathIndex,
-        reconcileLinks: Boolean,
+        reconcileMode: LinkReconcileMode,
+        attachmentsHashToPersist: String? = null,
     ): Int {
-        if (toDelete.isEmpty() && prepared.isEmpty() && !reconcileLinks) return 0
+        if (toDelete.isEmpty() &&
+            prepared.isEmpty() &&
+            reconcileMode == LinkReconcileMode.None &&
+            attachmentsHashToPersist == null
+        ) {
+            return 0
+        }
 
         val reindexedSet = prepared.mapTo(HashSet(prepared.size)) { it.note.path }
         var relinkedCount = 0
@@ -246,12 +316,16 @@ class VaultIndexer(
                     properties = data.properties,
                 )
             }
-            if (reconcileLinks) {
+            if (reconcileMode != LinkReconcileMode.None) {
                 relinkedCount = reconcileLinksInTransaction(
                     vaultId = vaultId,
                     pathIndex = pathIndex,
                     skipSourcePaths = reindexedSet,
+                    reconcileMode = reconcileMode,
                 )
+            }
+            if (attachmentsHashToPersist != null) {
+                noteDao.upsertIndexMeta(VaultIndexMetaEntity(vaultId, attachmentsHashToPersist))
             }
         }
         return relinkedCount
@@ -295,6 +369,7 @@ class VaultIndexer(
                 sourcePath = entry.path.value,
                 rawTarget = link.rawTarget,
                 targetNote = link.targetNote,
+                targetNameLower = WikilinkResolver.normalizeTargetName(link.targetNote),
                 resolvedTargetPath = resolved,
                 subpath = link.subpath,
                 alias = link.alias,
@@ -337,10 +412,33 @@ class VaultIndexer(
         vaultId: String,
         pathIndex: VaultPathIndex,
         skipSourcePaths: Set<String>,
+        reconcileMode: LinkReconcileMode,
     ): Int {
-        val allLinks = graphDao.getAllLinks(vaultId)
+        val candidateLinks = when (reconcileMode) {
+            LinkReconcileMode.None -> return 0
+            LinkReconcileMode.Full -> graphDao.getAllLinks(vaultId)
+            is LinkReconcileMode.Targeted -> {
+                if (reconcileMode.paths.isEmpty()) return 0
+                val changedPathValues = reconcileMode.paths.map { it.value }
+                val changedNames = LinkedHashSet<String>(reconcileMode.paths.size * 2).apply {
+                    for (path in reconcileMode.paths) {
+                        add(WikilinkResolver.normalizeTargetName(path.name))
+                        if (path.isMarkdown) {
+                            add(WikilinkResolver.normalizeTargetName(path.nameWithoutExtension))
+                        }
+                    }
+                }.toList()
+
+                if (changedPathValues.size + changedNames.size > MAX_TARGETED_BIND_ARGS) {
+                    graphDao.getAllLinks(vaultId)
+                } else {
+                    graphDao.getAffectedLinks(vaultId, changedPathValues, changedNames)
+                }
+            }
+        }
+
         var updated = 0
-        for (link in allLinks) {
+        for (link in candidateLinks) {
             if (link.sourcePath in skipSourcePaths) continue
             val source = VaultPath.ofOrNull(link.sourcePath) ?: continue
             val resolved = resolveTargetPath(source, link.targetNote, link.subpath, pathIndex)
@@ -379,9 +477,30 @@ class VaultIndexer(
         return count
     }
 
+    private fun computeAttachmentsHash(paths: Collection<VaultPath>): String {
+        val attachments = ArrayList<String>()
+        for (path in paths) {
+            if (!path.isMarkdown) attachments.add(path.value)
+        }
+        if (attachments.isEmpty()) return ""
+        attachments.sort()
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (path in attachments) {
+            digest.update(path.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private suspend fun <T> withVaultLock(vaultId: String, block: suspend () -> T): T {
         val mutex = vaultLocks.computeIfAbsent(vaultId) { Mutex() }
         return mutex.withLock { block() }
+    }
+
+    private sealed interface LinkReconcileMode {
+        data object None : LinkReconcileMode
+        data class Targeted(val paths: Set<VaultPath>) : LinkReconcileMode
+        data object Full : LinkReconcileMode
     }
 
     private data class PreparedNoteIndex(
@@ -392,4 +511,8 @@ class VaultIndexer(
         val tasks: List<NoteTaskEntity>,
         val properties: List<NotePropertyEntity>,
     )
+
+    private companion object {
+        const val MAX_TARGETED_BIND_ARGS = 400
+    }
 }

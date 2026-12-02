@@ -2,6 +2,8 @@ package io.gitshard.gitshard.data.prefs
 
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.AtomicFileWriter
+import io.gitshard.gitshard.core.VaultLockManager
+import io.gitshard.gitshard.core.VaultMutationKind
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -58,7 +60,9 @@ data class TemplatesConfig(
 }
 
 class NoteConfigStore(
+    private val lockManager: VaultLockManager = VaultLockManager(),
     private val dispatchers: AppDispatchers = AppDispatchers(),
+    private val onVaultMutated: (vaultId: String) -> Unit = {},
 ) {
     private val fileLocks = ConcurrentHashMap<String, Mutex>()
 
@@ -66,9 +70,10 @@ class NoteConfigStore(
         readConfig(vaultRoot, APP_JSON, ::parseAppConfig)
 
     suspend fun updateAppConfig(
+        vaultId: String,
         vaultRoot: File,
         transform: (NoteAppConfig) -> NoteAppConfig,
-    ) = updateConfig(vaultRoot, APP_JSON, ::parseAppConfig, transform) { before, after ->
+    ) = updateConfig(vaultId, vaultRoot, APP_JSON, ::parseAppConfig, transform) { before, after ->
         buildMap {
             if (after.newFileLocation != before.newFileLocation) {
                 put("newFileLocation", JsonPrimitive(after.newFileLocation.rawValue))
@@ -95,9 +100,10 @@ class NoteConfigStore(
         readConfig(vaultRoot, DAILY_NOTES_JSON, ::parseDailyNotesConfig)
 
     suspend fun updateDailyNotesConfig(
+        vaultId: String,
         vaultRoot: File,
         transform: (DailyNotesConfig) -> DailyNotesConfig,
-    ) = updateConfig(vaultRoot, DAILY_NOTES_JSON, ::parseDailyNotesConfig, transform) { before, after ->
+    ) = updateConfig(vaultId, vaultRoot, DAILY_NOTES_JSON, ::parseDailyNotesConfig, transform) { before, after ->
         buildMap {
             if (after.format != before.format) put("format", JsonPrimitive(after.format))
             if (after.folder != before.folder) put("folder", JsonPrimitive(after.folder))
@@ -109,9 +115,10 @@ class NoteConfigStore(
         readConfig(vaultRoot, TEMPLATES_JSON, ::parseTemplatesConfig)
 
     suspend fun updateTemplatesConfig(
+        vaultId: String,
         vaultRoot: File,
         transform: (TemplatesConfig) -> TemplatesConfig,
-    ) = updateConfig(vaultRoot, TEMPLATES_JSON, ::parseTemplatesConfig, transform) { before, after ->
+    ) = updateConfig(vaultId, vaultRoot, TEMPLATES_JSON, ::parseTemplatesConfig, transform) { before, after ->
         buildMap {
             if (after.folder != before.folder) put("folder", JsonPrimitive(after.folder))
             if (after.dateFormat != before.dateFormat) put("dateFormat", JsonPrimitive(after.dateFormat))
@@ -128,21 +135,33 @@ class NoteConfigStore(
     }
 
     private suspend fun <T> updateConfig(
+        vaultId: String,
         vaultRoot: File,
         fileName: String,
         parse: (JsonObject) -> T,
         transform: (T) -> T,
         diff: (before: T, after: T) -> Map<String, JsonElement?>,
-    ) = withContext(dispatchers.io) {
-        val file = configFile(vaultRoot, fileName)
-        val mutex = fileLocks.computeIfAbsent(file.canonicalPath) { Mutex() }
-        mutex.withLock {
-            val existing = readObjectStrict(file)
-            val before = parse(existing)
-            val patch = diff(before, transform(before))
-            if (patch.isNotEmpty()) {
-                writeMergedObject(file, existing, patch)
+    ) {
+        val mutated = lockManager.withWorkTreeLock(vaultId) {
+            withContext(dispatchers.io) {
+                val file = configFile(vaultRoot, fileName)
+                val mutex = fileLocks.computeIfAbsent(file.canonicalPath) { Mutex() }
+                mutex.withLock {
+                    val existing = readObjectStrict(file)
+                    val before = parse(existing)
+                    val patch = diff(before, transform(before))
+                    if (patch.isNotEmpty()) {
+                        writeMergedObject(file, existing, patch)
+                        lockManager.markMutated(vaultId, VaultMutationKind.CONFIG)
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
+        }
+        if (mutated) {
+            onVaultMutated(vaultId)
         }
     }
 

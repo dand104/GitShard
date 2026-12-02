@@ -92,6 +92,19 @@ interface GraphDao {
     @Query("SELECT * FROM note_links WHERE vaultId = :vaultId")
     suspend fun getAllLinks(vaultId: String): List<NoteLinkEntity>
 
+    @Query(
+        """
+        SELECT * FROM note_links
+        WHERE vaultId = :vaultId
+          AND (resolvedTargetPath IN (:changedPaths) OR targetNameLower IN (:changedNames))
+        """,
+    )
+    suspend fun getAffectedLinks(
+        vaultId: String,
+        changedPaths: List<String>,
+        changedNames: List<String>,
+    ): List<NoteLinkEntity>
+
     @Query("UPDATE note_links SET resolvedTargetPath = :resolvedTargetPath WHERE id = :linkId")
     suspend fun updateResolvedTarget(linkId: Long, resolvedTargetPath: String?)
 }

@@ -22,7 +22,7 @@ class VaultPathIndex(paths: Collection<VaultPath>) {
 
         for (path in paths) {
             val lowerPath = path.value.lowercase()
-            exact[lowerPath] = path
+            if (exact.put(lowerPath, path) != null) continue
             if (path.isMarkdown) {
                 noExt[lowerPath.removeSuffix(".md")] = path
                 stem.getOrPut(path.nameWithoutExtension.lowercase()) { ArrayList() }.add(path)
@@ -40,11 +40,28 @@ class VaultPathIndex(paths: Collection<VaultPath>) {
         byExactLower[lowerPath] ?: byNoExtLower[lowerPath]
 
     internal fun findBySuffix(lowerSuffix: String): List<VaultPath> {
+        val lastSegment = lowerSuffix.substringAfterLast('/')
+        val byName = byFileNameLower[lastSegment]
+        val byStem = byStemLower[lastSegment]
+        if (byName == null && byStem == null) return emptyList()
+
         val slashSuffix = "/$lowerSuffix"
         val slashSuffixMd = "/$lowerSuffix.md"
-        return byExactLower.entries.mapNotNull { (key, path) ->
-            if (key.endsWith(slashSuffix) || key.endsWith(slashSuffixMd)) path else null
+        val result = ArrayList<VaultPath>()
+
+        fun collect(candidates: List<VaultPath>?) {
+            if (candidates == null) return
+            for (path in candidates) {
+                val lowerPath = path.value.lowercase()
+                if (lowerPath.endsWith(slashSuffix) || lowerPath.endsWith(slashSuffixMd)) {
+                    result.add(path)
+                }
+            }
         }
+
+        collect(byName)
+        collect(byStem)
+        return result
     }
 
     internal fun findByShortName(lowerName: String): List<VaultPath> =
@@ -52,6 +69,15 @@ class VaultPathIndex(paths: Collection<VaultPath>) {
 }
 
 object WikilinkResolver {
+
+    fun normalizeTargetName(targetNote: String): String {
+        val lastSegment = targetNote.trim()
+            .replace('\\', '/')
+            .trimEnd('/')
+            .substringAfterLast('/')
+            .lowercase()
+        return if (lastSegment.endsWith(".md")) lastSegment.dropLast(3) else lastSegment
+    }
 
     fun resolve(
         sourceNote: VaultPath,

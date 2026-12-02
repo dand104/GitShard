@@ -18,6 +18,7 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["vaultId", "sourcePath"]),
         Index(value = ["vaultId", "resolvedTargetPath"]),
+        Index(value = ["vaultId", "targetNameLower"]),
     ],
 )
 data class NoteLinkEntity(
@@ -27,6 +28,7 @@ data class NoteLinkEntity(
     val sourcePath: String,
     val rawTarget: String,
     val targetNote: String,
+    val targetNameLower: String,
     val resolvedTargetPath: String?,
     val subpath: String?,
     val alias: String?,

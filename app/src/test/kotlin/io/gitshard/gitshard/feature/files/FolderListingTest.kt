@@ -1,7 +1,8 @@
 package io.gitshard.gitshard.feature.files
 
 import io.gitshard.gitshard.core.VaultPath
-import io.gitshard.gitshard.data.db.entity.NoteEntity
+import io.gitshard.gitshard.data.VaultFileEntry
+import io.gitshard.gitshard.data.db.dao.FolderNoteCount
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -9,57 +10,67 @@ import org.junit.Test
 
 class FolderListingTest {
 
-    private fun note(path: String, modified: Long, title: String? = null) = NoteEntity(
-        vaultId = "v1",
-        path = path,
-        folderPath = path.substringBeforeLast('/', missingDelimiterValue = ""),
-        name = path.substringAfterLast('/'),
-        title = title ?: path.substringAfterLast('/').removeSuffix(".md"),
-        snippet = "",
-        lastModified = modified,
-        fileSize = 10L,
-        wordCount = 2,
-    )
-
     @Test
-    fun `groups nested folders avoids prefix collisions and sorts deterministically`() {
-        val all = listOf(
-            note("Home.md", 100L),
-            note("Recent.md", 300L),
-            note("Beta.md", 300L),
-            note("Daily/2026-11-28.md", 250L),
-            note("Projects/Alpha.md", 200L),
-            note("Projects/Backend/API.md", 150L),
-            note("ProjectsArchive/Old.md", 50L),
-            note("Deep/A/B/Leaf.md", 10L),
+    fun `groups nested folders merges empty disk folders avoids prefix collisions and sorts deterministically`() {
+        val counts = listOf(
+            FolderNoteCount("", 3),
+            FolderNoteCount("Daily", 1),
+            FolderNoteCount("Projects", 1),
+            FolderNoteCount("Projects/Backend", 1),
+            FolderNoteCount("ProjectsArchive", 1),
+            FolderNoteCount("Deep/A/B", 1),
         )
 
-        val root = buildFolderListing(all, currentFolder = "")
+        val root = buildFolderRows(
+            folderCounts = counts,
+            diskFolderPaths = listOf("EmptyFolder", "Projects"),
+            currentFolder = "",
+        )
         assertEquals(
             listOf(
                 FolderRow(name = "Daily", fullPath = "Daily", noteCount = 1),
                 FolderRow(name = "Deep", fullPath = "Deep", noteCount = 1),
+                FolderRow(name = "EmptyFolder", fullPath = "EmptyFolder", noteCount = 0),
                 FolderRow(name = "Projects", fullPath = "Projects", noteCount = 2),
                 FolderRow(name = "ProjectsArchive", fullPath = "ProjectsArchive", noteCount = 1),
             ),
-            root.folders,
+            root,
         )
-        assertEquals(listOf("Beta.md", "Recent.md", "Home.md"), root.notes.map { it.path })
 
-        val projects = buildFolderListing(all, currentFolder = "Projects")
+        val projects = buildFolderRows(
+            folderCounts = counts,
+            diskFolderPaths = listOf("Projects/Backend", "Projects/Scratch"),
+            currentFolder = "Projects",
+        )
         assertEquals(
-            listOf(FolderRow(name = "Backend", fullPath = "Projects/Backend", noteCount = 1)),
-            projects.folders,
+            listOf(
+                FolderRow(name = "Backend", fullPath = "Projects/Backend", noteCount = 1),
+                FolderRow(name = "Scratch", fullPath = "Projects/Scratch", noteCount = 0),
+            ),
+            projects,
         )
-        assertEquals(listOf("Projects/Alpha.md"), projects.notes.map { it.path })
 
-        val deep = buildFolderListing(all, currentFolder = "Deep")
-        assertEquals(listOf(FolderRow(name = "A", fullPath = "Deep/A", noteCount = 1)), deep.folders)
-        assertTrue(deep.notes.isEmpty())
+        val deep = buildFolderRows(counts, emptyList(), currentFolder = "Deep")
+        assertEquals(listOf(FolderRow(name = "A", fullPath = "Deep/A", noteCount = 1)), deep)
 
-        val missing = buildFolderListing(all, currentFolder = "DoesNotExist")
-        assertTrue(missing.folders.isEmpty())
-        assertTrue(missing.notes.isEmpty())
+        val missing = buildFolderRows(counts, emptyList(), currentFolder = "DoesNotExist")
+        assertTrue(missing.isEmpty())
+    }
+
+    @Test
+    fun `filters unsupported attachments based on vault preference`() {
+        val files = listOf(
+            VaultFileEntry(VaultPath.of("diagram.png"), 1L, 128L),
+            VaultFileEntry(VaultPath.of("raw.txt"), 1L, 64L),
+        )
+        assertEquals(
+            listOf("diagram.png"),
+            filterAttachments(files, showUnsupportedFiles = false).map { it.name },
+        )
+        assertEquals(
+            listOf("diagram.png", "raw.txt"),
+            filterAttachments(files, showUnsupportedFiles = true).map { it.name },
+        )
     }
 
     @Test

@@ -13,6 +13,7 @@ import io.gitshard.gitshard.data.db.entity.NoteLinkEntity
 import io.gitshard.gitshard.data.db.entity.NotePropertyEntity
 import io.gitshard.gitshard.data.db.entity.NoteTagEntity
 import io.gitshard.gitshard.data.db.entity.NoteTaskEntity
+import io.gitshard.gitshard.data.db.entity.VaultIndexMetaEntity
 
 @Database(
     entities = [
@@ -22,6 +23,7 @@ import io.gitshard.gitshard.data.db.entity.NoteTaskEntity
         NoteTagEntity::class,
         NoteTaskEntity::class,
         NotePropertyEntity::class,
+        VaultIndexMetaEntity::class,
     ],
     version = 1,
     exportSchema = true,

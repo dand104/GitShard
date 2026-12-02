@@ -3,9 +3,13 @@ package io.gitshard.gitshard.feature.files
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.ViewModelStore
 import io.gitshard.gitshard.core.AppDispatchers
+import io.gitshard.gitshard.core.VaultMutation
+import io.gitshard.gitshard.core.VaultMutationKind
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
+import io.gitshard.gitshard.data.VaultDirectEntries
 import io.gitshard.gitshard.data.VaultStorage
+import io.gitshard.gitshard.data.db.dao.FolderNoteCount
 import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.prefs.CredentialsStore
@@ -29,7 +33,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
@@ -145,6 +152,49 @@ class FileTreeViewModelTest {
         defaultScheduler.runCurrent()
     }
 
+    @Test
+    fun `ignores content-only mutations for disk refresh while reacting to structure and config changes`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+        val vaultDir = tempFolder.newFolder("vault-mutations")
+        val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
+        registry.upsert(VaultConfig(id = "v1", name = "One", rootPath = vaultDir.path), setActive = true)
+
+        val mutations = MutableSharedFlow<VaultMutation>(extraBufferCapacity = 8)
+        var diskReads = 0
+
+        val vm = createViewModel(
+            registry = registry,
+            notesByVault = { MutableStateFlow(emptyList()) },
+            dispatchers = dispatchers,
+            listDirectEntries = { _, _ ->
+                diskReads++
+                VaultDirectEntries()
+            },
+            vaultMutations = mutations,
+        )
+        val store = ViewModelStore().apply { put("ft", vm) }
+        val stateJob = launch { vm.uiState.collect {} }
+        runCurrent()
+        val initialReads = diskReads
+
+        mutations.tryEmit(VaultMutation("v1", VaultMutationKind.CONTENT))
+        runCurrent()
+        assertEquals(initialReads, diskReads)
+
+        mutations.tryEmit(VaultMutation("v1", VaultMutationKind.STRUCTURE))
+        runCurrent()
+        assertEquals(initialReads + 1, diskReads)
+
+        mutations.tryEmit(VaultMutation("v1", VaultMutationKind.CONFIG))
+        runCurrent()
+        assertEquals(initialReads + 2, diskReads)
+
+        stateJob.cancel()
+        store.clear()
+    }
+
     private fun sampleNote(vaultId: String, path: String) = NoteEntity(
         vaultId = vaultId,
         path = path,
@@ -161,6 +211,8 @@ class FileTreeViewModelTest {
         registry: VaultRegistryStore,
         notesByVault: (String) -> Flow<List<NoteEntity>>,
         dispatchers: AppDispatchers,
+        listDirectEntries: suspend (File, String) -> VaultDirectEntries = { _, _ -> VaultDirectEntries() },
+        vaultMutations: Flow<VaultMutation> = emptyFlow(),
         syncVaultIndex: suspend (String, File) -> Unit = { _, _ -> },
     ): FileTreeViewModel {
         val prefs = AppPreferences(InMemoryDataStore(emptyPreferences()))
@@ -222,11 +274,28 @@ class FileTreeViewModelTest {
             storage = VaultStorage(dispatchers),
             indexSingleFile = { _, _, _, _ -> },
             reindexPaths = { _, _, _ -> },
-            config = NoteConfigStore(dispatchers),
+            config = NoteConfigStore(dispatchers = dispatchers),
         )
         return FileTreeViewModel(
             vaultRegistry = registry,
-            observeAllNotes = notesByVault,
+            observeNotesInFolder = { vaultId, folderPath ->
+                notesByVault(vaultId).map { notes ->
+                    notes.filter { it.folderPath == folderPath }
+                        .sortedWith(
+                            compareByDescending<NoteEntity> { it.lastModified }
+                                .thenBy { it.title.lowercase() },
+                        )
+                }
+            },
+            observeFolderNoteCounts = { vaultId ->
+                notesByVault(vaultId).map { notes ->
+                    notes.groupingBy { it.folderPath }.eachCount()
+                        .map { (folderPath, count) -> FolderNoteCount(folderPath, count) }
+                }
+            },
+            listDirectEntries = listDirectEntries,
+            readShowUnsupportedFiles = { false },
+            vaultMutations = vaultMutations,
             syncVaultIndex = syncVaultIndex,
             noteService = noteService,
             syncCoordinator = coordinator,
