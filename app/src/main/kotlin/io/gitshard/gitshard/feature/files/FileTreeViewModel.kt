@@ -70,6 +70,7 @@ data class FileTreeUiState(
     val totalNoteCount: Int = 0,
     val isIndexing: Boolean = false,
     val syncState: VaultSyncState = VaultSyncState.Idle,
+    val lastSyncedAtEpochMillis: Long? = null,
 )
 
 sealed interface FileTreeEvent {
@@ -230,16 +231,23 @@ class FileTreeViewModel internal constructor(
         )
     }.filterNotNull().flowOn(dispatchers.default)
 
-    private val syncStateFlow = activeVaultByIdFlow.flatMapLatest { vault ->
-        if (vault == null) flowOf(VaultSyncState.Idle) else syncCoordinator.observeState(vault.id)
+    private val syncOverviewFlow = activeVaultByIdFlow.flatMapLatest { vault ->
+        if (vault == null) {
+            flowOf(VaultSyncState.Idle to null)
+        } else {
+            combine(
+                syncCoordinator.observeState(vault.id),
+                syncCoordinator.observeLastSyncedAt(vault.id),
+            ) { state, lastSyncedAt -> state to lastSyncedAt }
+        }
     }
 
     val uiState: StateFlow<FileTreeUiState> = combine(
         vaultRegistry.state,
         listingFlow,
         isIndexing,
-        syncStateFlow,
-    ) { registry, snapshot, indexing, syncState ->
+        syncOverviewFlow,
+    ) { registry, snapshot, indexing, (syncState, lastSyncedAt) ->
         val activeVaultId = registry.activeVault?.id
         val isListingPending = activeVaultId != null && snapshot.vaultId != activeVaultId
         val matched = snapshot.takeIf { !isListingPending }
@@ -254,6 +262,7 @@ class FileTreeViewModel internal constructor(
             totalNoteCount = matched?.totalNoteCount ?: 0,
             isIndexing = indexing || isListingPending,
             syncState = syncState,
+            lastSyncedAtEpochMillis = lastSyncedAt,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -362,14 +371,40 @@ class FileTreeViewModel internal constructor(
     fun syncNow() {
         val vault = uiState.value.activeVault ?: return
         viewModelScope.launch {
-            when (val result = syncCoordinator.sync(vault.id)) {
-                is SyncResult.Error -> _events.trySend(FileTreeEvent.ShowMessage(result.message))
-                is SyncResult.Conflicts -> _events.trySend(
-                    FileTreeEvent.ShowMessage("Sync conflicts in ${result.paths.size} file(s)"),
-                )
-                SyncResult.UpToDate,
-                is SyncResult.Synced,
-                    -> Unit
+            handleSyncResult(syncCoordinator.sync(vault.id), explicitMessage = false)
+        }
+    }
+
+    fun syncWithMessage(commitMessage: String) {
+        val vault = uiState.value.activeVault ?: return
+        val cleaned = commitMessage.trim()
+        if (cleaned.isEmpty()) {
+            _events.trySend(FileTreeEvent.ShowMessage("Enter a commit message"))
+            return
+        }
+        viewModelScope.launch {
+            handleSyncResult(syncCoordinator.sync(vault.id, commitMessage = cleaned), explicitMessage = true)
+        }
+    }
+
+    fun clearLockAndSync() {
+        val vault = uiState.value.activeVault ?: return
+        viewModelScope.launch {
+            handleSyncResult(syncCoordinator.clearStaleLockAndSync(vault.id), explicitMessage = false)
+        }
+    }
+
+    private fun handleSyncResult(result: SyncResult, explicitMessage: Boolean) {
+        when (result) {
+            is SyncResult.Error -> _events.trySend(FileTreeEvent.ShowMessage(result.message))
+            is SyncResult.Conflicts -> _events.trySend(
+                FileTreeEvent.ShowMessage("Sync conflicts in ${result.paths.size} file(s)"),
+            )
+            SyncResult.UpToDate -> if (explicitMessage) {
+                _events.trySend(FileTreeEvent.ShowMessage("Nothing to commit"))
+            }
+            is SyncResult.Synced -> if (explicitMessage) {
+                _events.trySend(FileTreeEvent.ShowMessage("Changes committed and synced"))
             }
         }
     }

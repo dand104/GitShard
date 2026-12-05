@@ -65,4 +65,14 @@ interface GitClient {
     )
 
     suspend fun abortMerge(repoDir: File)
+
+    suspend fun setRemoteUrl(
+        repoDir: File,
+        remoteUrl: String?,
+        defaultBranch: String = "main",
+    )
+
+    suspend fun clearStaleLocks(repoDir: File): Boolean
+
+    suspend fun releaseLock(repoDir: File)
 }

@@ -32,8 +32,8 @@ import io.gitshard.gitshard.testutil.InMemoryDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -195,6 +195,54 @@ class FileTreeViewModelTest {
         store.clear()
     }
 
+    @Test
+    fun `syncWithMessage validates message commits and clearLockAndSync updates lastSyncedAt`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+        val vaultDir = tempFolder.newFolder("vault-sync-actions")
+        val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
+        registry.upsert(VaultConfig(id = "v1", name = "One", rootPath = vaultDir.path), setActive = true)
+
+        val committedMessages = ArrayList<String>()
+        var locksCleared = false
+
+        val vm = createViewModel(
+            registry = registry,
+            notesByVault = { MutableStateFlow(emptyList()) },
+            dispatchers = dispatchers,
+            onCommit = { _, message, _ ->
+                committedMessages.add(message)
+                CommitResult.Committed("abc123", changedCount = 1)
+            },
+            onFetch = { _, _ -> FetchResult.NoRemote },
+            onClearStaleLocks = {
+                locksCleared = true
+                true
+            },
+        )
+        val store = ViewModelStore().apply { put("ft", vm) }
+        val stateJob = launch { vm.uiState.collect {} }
+        runCurrent()
+
+        vm.syncWithMessage("   ")
+        runCurrent()
+        assertEquals(FileTreeEvent.ShowMessage("Enter a commit message"), vm.events.first())
+
+        vm.syncWithMessage("  Manual snapshot  ")
+        runCurrent()
+        assertEquals(listOf("Manual snapshot"), committedMessages)
+        assertEquals(FileTreeEvent.ShowMessage("Changes committed and synced"), vm.events.first())
+        assertTrue(vm.uiState.value.lastSyncedAtEpochMillis != null)
+
+        vm.clearLockAndSync()
+        runCurrent()
+        assertTrue(locksCleared)
+
+        stateJob.cancel()
+        store.clear()
+    }
+
     private fun sampleNote(vaultId: String, path: String) = NoteEntity(
         vaultId = vaultId,
         path = path,
@@ -214,6 +262,9 @@ class FileTreeViewModelTest {
         listDirectEntries: suspend (File, String) -> VaultDirectEntries = { _, _ -> VaultDirectEntries() },
         vaultMutations: Flow<VaultMutation> = emptyFlow(),
         syncVaultIndex: suspend (String, File) -> Unit = { _, _ -> },
+        onCommit: suspend (File, String, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
+        onFetch: suspend (File, GitCredentials) -> FetchResult = { _, _ -> FetchResult.Fetched },
+        onClearStaleLocks: suspend (File) -> Boolean = { false },
     ): FileTreeViewModel {
         val prefs = AppPreferences(InMemoryDataStore(emptyPreferences()))
         val credentials = CredentialsStore(
@@ -239,9 +290,9 @@ class FileTreeViewModelTest {
                 repoDir: File,
                 message: String,
                 author: GitAuthor,
-            ) = CommitResult.NothingToCommit
+            ) = onCommit(repoDir, message, author)
 
-            override suspend fun fetch(repoDir: File, credentials: GitCredentials) = FetchResult.Fetched
+            override suspend fun fetch(repoDir: File, credentials: GitCredentials) = onFetch(repoDir, credentials)
             override suspend fun mergeFetched(repoDir: File, author: GitAuthor) = PullResult.UpToDate
             override suspend fun pull(
                 repoDir: File,
@@ -259,6 +310,9 @@ class FileTreeViewModelTest {
             override suspend fun log(repoDir: File, limit: Int) = emptyList<GitCommit>()
             override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) = Unit
             override suspend fun abortMerge(repoDir: File) = Unit
+            override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) = Unit
+            override suspend fun clearStaleLocks(repoDir: File) = onClearStaleLocks(repoDir)
+            override suspend fun releaseLock(repoDir: File) = Unit
         }
         val coordinator = VaultSyncCoordinator(
             vaultRegistry = registry,

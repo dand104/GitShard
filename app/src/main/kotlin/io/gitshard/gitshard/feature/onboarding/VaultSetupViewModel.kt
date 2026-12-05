@@ -14,6 +14,7 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.git.GitAuthor
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.GitCredentials
+import io.gitshard.gitshard.git.GitRemoteUrlValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,7 +25,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.URI
 import java.time.Clock
 
 enum class VaultSetupMode {
@@ -239,25 +239,8 @@ class VaultSetupViewModel internal constructor(
         }
     }
 
-    internal fun validateRemoteUrl(url: String): String? {
-        if (url.isEmpty()) return "Enter a repository URL"
-        if (url.startsWith("git@") || url.startsWith("ssh://", ignoreCase = true)) {
-            return "SSH URLs are not supported yet. Use an HTTPS repository URL."
-        }
-        if (url.startsWith("http://", ignoreCase = true)) {
-            return "Insecure HTTP URLs are not supported. Use an HTTPS repository URL."
-        }
-        if (url.startsWith("file://", ignoreCase = true)) {
-            return "Local file URLs are not supported. Use an HTTPS repository URL."
-        }
-        if (!url.startsWith("https://", ignoreCase = true)) {
-            return "Repository URL must start with https://"
-        }
-        val parsed = runCatching { URI(url) }.getOrNull()
-            ?: return "Enter a valid repository URL"
-        if (parsed.host.isNullOrBlank()) return "Enter a valid repository URL"
-        return null
-    }
+    internal fun validateRemoteUrl(url: String): String? =
+        GitRemoteUrlValidator.validate(url)
 
     internal fun inferVaultName(url: String): String {
         val withoutScheme = url

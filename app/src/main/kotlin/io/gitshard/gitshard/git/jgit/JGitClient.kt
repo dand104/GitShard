@@ -22,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.eclipse.jgit.api.CheckoutCommand
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.api.MergeCommand
 import org.eclipse.jgit.api.MergeResult
@@ -47,7 +48,9 @@ import org.eclipse.jgit.lib.RepositoryCache
 import org.eclipse.jgit.lib.RepositoryState
 import org.eclipse.jgit.revwalk.RevWalk
 import org.eclipse.jgit.transport.RefSpec
+import org.eclipse.jgit.transport.RemoteConfig
 import org.eclipse.jgit.transport.RemoteRefUpdate
+import org.eclipse.jgit.transport.URIish
 import org.eclipse.jgit.treewalk.AbstractTreeIterator
 import org.eclipse.jgit.treewalk.CanonicalTreeParser
 import org.eclipse.jgit.treewalk.EmptyTreeIterator
@@ -317,10 +320,13 @@ class JGitClient internal constructor(
                 .setProgressMonitor(monitor)
                 .applyTransportConfig(credentials)
 
-            if (fullBranch != null && branchName != null &&
-                BranchConfig(repo.config, branchName).remote.isNullOrBlank()
-            ) {
-                pushCmd.setRefSpecs(RefSpec("$fullBranch:$fullBranch"))
+            if (fullBranch != null && branchName != null) {
+                val branchConfig = BranchConfig(repo.config, branchName)
+                val remoteBranchRef = branchConfig.merge?.takeIf { it.startsWith(Constants.R_HEADS) }
+                val targetRef = remoteBranchRef ?: fullBranch
+                if (branchConfig.remote.isNullOrBlank() || targetRef != fullBranch) {
+                    pushCmd.setRefSpecs(RefSpec("$fullBranch:$targetRef"))
+                }
             }
 
             val results = pushCmd.call()
@@ -397,6 +403,18 @@ class JGitClient internal constructor(
             if (deleted) {
                 git.rm().addFilepattern(path.value).call()
             } else {
+                val target = path.resolveIn(repoDir)
+                if (!target.exists()) {
+                    runCatching {
+                        git.checkout()
+                            .setStage(CheckoutCommand.Stage.OURS)
+                            .addPath(path.value)
+                            .call()
+                    }
+                }
+                require(target.exists() && target.isFile) {
+                    "Local file does not exist for conflict resolution: ${path.value}"
+                }
                 git.add().addFilepattern(path.value).call()
             }
             Unit
@@ -406,14 +424,111 @@ class JGitClient internal constructor(
     override suspend fun abortMerge(repoDir: File) = withRepoLock(repoDir) {
         openGit(repoDir).use { git ->
             val repo = git.repository
-            git.reset()
-                .setMode(ResetCommand.ResetType.HARD)
-                .setRef(Constants.HEAD)
-                .call()
+            if (repo.resolve(Constants.HEAD) != null) {
+                git.reset()
+                    .setMode(ResetCommand.ResetType.HARD)
+                    .setRef(Constants.HEAD)
+                    .call()
+            }
             if (repo.repositoryState != RepositoryState.SAFE) {
                 repo.writeMergeHeads(null)
                 repo.writeMergeCommitMsg(null)
             }
+        }
+    }
+
+    override suspend fun setRemoteUrl(
+        repoDir: File,
+        remoteUrl: String?,
+        defaultBranch: String,
+    ) = withRepoLock(repoDir) {
+        openGit(repoDir).use { git ->
+            val repo = git.repository
+            val fullBranch = repo.fullBranch?.takeIf { it.startsWith(Constants.R_HEADS) }
+            val activeBranch = fullBranch?.let(Repository::shortenRefName)
+            val remoteName = resolveRemoteName(git, activeBranch) ?: Constants.DEFAULT_REMOTE_NAME
+            val trimmedUrl = remoteUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val normalizedBranch = defaultBranch.trim().ifEmpty { DEFAULT_BRANCH }
+
+            if (trimmedUrl == null) {
+                repo.config.apply {
+                    unsetSection(ConfigConstants.CONFIG_REMOTE_SECTION, remoteName)
+                    activeBranch?.let { branch ->
+                        unset(ConfigConstants.CONFIG_BRANCH_SECTION, branch, ConfigConstants.CONFIG_KEY_REMOTE)
+                        unset(ConfigConstants.CONFIG_BRANCH_SECTION, branch, ConfigConstants.CONFIG_KEY_MERGE)
+                    }
+                    save()
+                }
+                return@withRepoLock
+            }
+
+            val existingRemotes = git.remoteList().call().map { it.name }
+            if (remoteName in existingRemotes) {
+                git.remoteSetUrl()
+                    .setRemoteName(remoteName)
+                    .setRemoteUri(URIish(trimmedUrl))
+                    .call()
+            } else {
+                git.remoteAdd()
+                    .setName(remoteName)
+                    .setUri(URIish(trimmedUrl))
+                    .call()
+            }
+
+            val config = repo.config
+            val remoteConfig = RemoteConfig(config, remoteName)
+            if (remoteConfig.fetchRefSpecs.isEmpty()) {
+                remoteConfig.addFetchRefSpec(
+                    RefSpec("+${Constants.R_HEADS}*:${Constants.R_REMOTES}$remoteName/*"),
+                )
+                remoteConfig.update(config)
+            }
+
+            val trackingBranch = activeBranch ?: normalizedBranch
+            config.setString(
+                ConfigConstants.CONFIG_BRANCH_SECTION,
+                trackingBranch,
+                ConfigConstants.CONFIG_KEY_REMOTE,
+                remoteName,
+            )
+            config.setString(
+                ConfigConstants.CONFIG_BRANCH_SECTION,
+                trackingBranch,
+                ConfigConstants.CONFIG_KEY_MERGE,
+                "${Constants.R_HEADS}$normalizedBranch",
+            )
+            config.save()
+        }
+    }
+
+    override suspend fun clearStaleLocks(repoDir: File): Boolean = withRepoLock(repoDir) {
+        val gitDir = RepositoryCache.FileKey.resolve(repoDir, FS.DETECTED)
+            ?: File(repoDir, Constants.DOT_GIT)
+        if (!gitDir.isDirectory) return@withRepoLock false
+
+        var removedAny = false
+        listOf("index.lock", "HEAD.lock", "MERGE_HEAD.lock", "packed-refs.lock").forEach { name ->
+            val lockFile = File(gitDir, name)
+            if (lockFile.isFile && lockFile.delete()) {
+                removedAny = true
+            }
+        }
+        val refsDir = File(gitDir, "refs")
+        if (refsDir.isDirectory) {
+            refsDir.walkBottomUp().forEach { candidate ->
+                if (candidate.isFile && candidate.name.endsWith(".lock") && candidate.delete()) {
+                    removedAny = true
+                }
+            }
+        }
+        removedAny
+    }
+
+    override suspend fun releaseLock(repoDir: File) {
+        val lockKey = withContext(dispatchers.io) { repoDir.canonicalPath }
+        val mutex = repoLocks[lockKey] ?: return
+        mutex.withLock {
+            repoLocks.remove(lockKey, mutex)
         }
     }
 

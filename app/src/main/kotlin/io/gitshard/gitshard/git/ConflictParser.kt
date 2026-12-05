@@ -74,7 +74,7 @@ object ConflictParser {
         return if (parsed.hasConflicts) {
             ConflictFile(path = path, kind = ConflictKind.CONTENT, document = parsed)
         } else {
-            ConflictFile(path = path, kind = ConflictKind.BINARY_OR_UNPARSEABLE)
+            ConflictFile(path = path, kind = ConflictKind.BINARY_OR_UNPARSEABLE, isCleanText = true)
         }
     }
 

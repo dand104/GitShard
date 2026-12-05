@@ -106,6 +106,7 @@ data class ConflictFile(
     val path: VaultPath,
     val kind: ConflictKind,
     val document: ParsedConflictDocument? = null,
+    val isCleanText: Boolean = false,
 )
 
 sealed interface CommitResult {

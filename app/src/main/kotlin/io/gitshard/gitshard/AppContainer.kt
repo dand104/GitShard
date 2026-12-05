@@ -17,9 +17,12 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.data.sync.GitSyncWorkerFactory
 import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
+import io.gitshard.gitshard.feature.conflicts.ConflictsViewModel
 import io.gitshard.gitshard.feature.editor.EditorViewModel
 import io.gitshard.gitshard.feature.files.FileTreeViewModel
+import io.gitshard.gitshard.feature.history.GitHistoryViewModel
 import io.gitshard.gitshard.feature.onboarding.VaultSetupViewModel
+import io.gitshard.gitshard.feature.settings.SettingsViewModel
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.jgit.JGitClient
 import kotlinx.coroutines.CoroutineScope
@@ -132,5 +135,31 @@ class AppContainer(context: Context) {
         appPreferences = appPreferences,
         appScope = appScope,
         dispatchers = dispatchers,
+    )
+
+    fun conflictsViewModel(vaultId: String): ConflictsViewModel = ConflictsViewModel(
+        vaultId = vaultId,
+        syncCoordinator = syncCoordinator,
+        vaultMutations = vaultLockManager.mutations,
+        dispatchers = dispatchers,
+    )
+
+    fun settingsViewModel(initialVaultId: String?): SettingsViewModel = SettingsViewModel(
+        initialVaultId = initialVaultId,
+        vaultRegistry = vaultRegistry,
+        credentialsStore = credentialsStore,
+        appPreferences = appPreferences,
+        noteConfigStore = noteConfigStore,
+        syncCoordinator = syncCoordinator,
+        vaultIndexer = vaultIndexer,
+        gitClient = gitClient,
+        lockManager = vaultLockManager,
+        dispatchers = dispatchers,
+    )
+
+    fun gitHistoryViewModel(vaultId: String): GitHistoryViewModel = GitHistoryViewModel(
+        vaultId = vaultId,
+        vaultRegistry = vaultRegistry,
+        gitClient = gitClient,
     )
 }

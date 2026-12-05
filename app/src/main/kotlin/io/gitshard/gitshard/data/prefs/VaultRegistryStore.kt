@@ -95,6 +95,8 @@ class VaultRegistryStore(
             rootPath = canonicalRootPath,
             remoteUrl = vault.remoteUrl?.trim()?.takeIf { it.isNotEmpty() },
             defaultBranch = vault.defaultBranch.trim().ifEmpty { "main" },
+            authorName = vault.authorName.trim().ifEmpty { GitAuthor.DEFAULT.name },
+            authorEmail = vault.authorEmail.trim().ifEmpty { GitAuthor.DEFAULT.email },
         )
         dataStore.updateData { current ->
             val idx = current.vaults.indexOfFirst { it.id == normalized.id }

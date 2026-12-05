@@ -274,9 +274,18 @@ class VaultIndexer(
         )
     }
 
-    suspend fun clearVaultIndex(vaultId: String) = withVaultLock(vaultId) {
-        cachedPathsByVault.remove(vaultId)
-        noteDao.deleteVaultIndex(vaultId)
+    suspend fun clearVaultIndex(vaultId: String) {
+        val mutex = vaultLocks[vaultId]
+        if (mutex != null) {
+            mutex.withLock {
+                cachedPathsByVault.remove(vaultId)
+                noteDao.deleteVaultIndex(vaultId)
+                vaultLocks.remove(vaultId, mutex)
+            }
+        } else {
+            cachedPathsByVault.remove(vaultId)
+            noteDao.deleteVaultIndex(vaultId)
+        }
     }
 
     private suspend fun getOrScanPathsSnapshot(vaultId: String, vaultRoot: File): MutableSet<VaultPath> {

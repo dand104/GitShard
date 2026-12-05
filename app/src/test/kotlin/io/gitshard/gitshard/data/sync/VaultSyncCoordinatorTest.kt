@@ -556,6 +556,218 @@ class VaultSyncCoordinatorTest {
         assertEquals(VaultSyncState.Idle, harness.coordinator.observeState("v1").first())
     }
 
+    @Test
+    fun `resolveConflict completes merge and pushes after last conflict is resolved`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val (desktopDir, mobileDir, remoteUri) = createPairedJGitRepos(gitClient)
+
+        AtomicFileWriter.writeText(File(desktopDir, "Home.md"), "# Home\nDesktop\n")
+        File(desktopDir, "pic.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x00, 0x01))
+        gitClient.commitAllIfDirty(desktopDir, "Desktop edits")
+        assertEquals(PushResult.Pushed, gitClient.push(desktopDir))
+
+        AtomicFileWriter.writeText(File(mobileDir, "Home.md"), "# Home\nMobile\n")
+        File(mobileDir, "pic.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x00, 0x02))
+
+        val reindexed = ArrayList<Set<VaultPath>>()
+        val harness = createHarness(
+            gitClient = gitClient,
+            dispatchers = dispatchers,
+            onReindex = { _, _, paths -> reindexed.add(paths.toSet()) },
+        )
+        harness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+        )
+
+        val initial = harness.coordinator.sync("v1")
+        assertEquals(
+            SyncResult.Conflicts(setOf(VaultPath.of("Home.md"), VaultPath.of("pic.png"))),
+            initial,
+        )
+
+        val loaded = harness.coordinator.loadConflicts("v1")
+        assertEquals(2, loaded.size)
+
+        val afterText = harness.coordinator.resolveConflict(
+            vaultId = "v1",
+            path = VaultPath.of("Home.md"),
+            deleted = false,
+            resolvedContent = "# Home\nResolved\n",
+        )
+        assertEquals(SyncResult.Conflicts(setOf(VaultPath.of("pic.png"))), afterText)
+        assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Conflicts)
+
+        val afterBinary = harness.coordinator.resolveConflict(
+            vaultId = "v1",
+            path = VaultPath.of("pic.png"),
+            deleted = true,
+        )
+        assertTrue(afterBinary is SyncResult.Synced && afterBinary.pushed)
+        assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Synced)
+        assertTrue(harness.coordinator.lastSyncedAt("v1") != null)
+        assertFalse(File(mobileDir, "pic.png").exists())
+        assertEquals("# Home\nResolved\n", File(mobileDir, "Home.md").readText())
+        assertTrue(VaultPath.of("Home.md") in reindexed.flatten())
+        assertTrue(VaultPath.of("pic.png") in reindexed.flatten())
+    }
+
+    @Test
+    fun `abortMerge reverts conflicted and merged files and clears conflict state`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val (desktopDir, mobileDir, remoteUri) = createPairedJGitRepos(gitClient)
+
+        AtomicFileWriter.writeText(File(desktopDir, "Home.md"), "# Home\nDesktop\n")
+        AtomicFileWriter.writeText(File(desktopDir, "CleanFromDesktop.md"), "# Clean\n")
+        gitClient.commitAllIfDirty(desktopDir, "Desktop")
+        assertEquals(PushResult.Pushed, gitClient.push(desktopDir))
+
+        AtomicFileWriter.writeText(File(mobileDir, "Home.md"), "# Home\nMobile\n")
+        val reindexed = ArrayList<Set<VaultPath>>()
+        val harness = createHarness(
+            gitClient = gitClient,
+            dispatchers = dispatchers,
+            onReindex = { _, _, paths -> reindexed.add(paths.toSet()) },
+        )
+        harness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+        )
+
+        assertTrue(harness.coordinator.sync("v1") is SyncResult.Conflicts)
+        reindexed.clear()
+
+        val emitted = ArrayList<VaultExternalChange>()
+        val collectJob = launch { harness.coordinator.externalChanges.collect(emitted::add) }
+        runCurrent()
+
+        val aborted = harness.coordinator.abortMerge("v1")
+        runCurrent()
+        collectJob.cancel()
+
+        assertEquals(SyncResult.UpToDate, aborted)
+        assertEquals(VaultSyncState.Idle, harness.coordinator.observeState("v1").first())
+        assertFalse(File(mobileDir, "CleanFromDesktop.md").exists())
+        assertEquals("# Home\nMobile\n", File(mobileDir, "Home.md").readText())
+        assertTrue(gitClient.status(mobileDir).isClean)
+        assertEquals(setOf(VaultPath.of("Home.md"), VaultPath.of("CleanFromDesktop.md")), reindexed.single())
+        assertEquals(setOf(VaultPath.of("Home.md"), VaultPath.of("CleanFromDesktop.md")), emitted.single().paths)
+    }
+
+    @Test
+    fun `exposes errorKind LOCK preserves lastSyncedAt and recovers via clearStaleLockAndSync`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val vaultDir = tempFolder.newFolder("stale-lock-vault")
+        gitClient.init(vaultDir)
+
+        val harness = createHarness(gitClient = gitClient, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "Local", rootPath = vaultDir.path))
+
+        assertEquals(SyncResult.UpToDate, harness.coordinator.sync("v1"))
+        val syncedAt = harness.coordinator.observeLastSyncedAt("v1").first()
+        assertEquals(fixedClock.millis(), syncedAt)
+
+        AtomicFileWriter.writeText(File(vaultDir, "Note.md"), "# Locked\n")
+        File(vaultDir, ".git/index.lock").writeText("stale")
+
+        val lockError = harness.coordinator.sync("v1")
+        assertTrue(lockError is SyncResult.Error && lockError.isRetryable)
+        val failedState = harness.coordinator.observeState("v1").first() as VaultSyncState.Failed
+        assertEquals(GitErrorKind.LOCK, failedState.errorKind)
+        assertEquals(syncedAt, failedState.lastSyncedAtEpochMillis)
+
+        val recovered = harness.coordinator.clearStaleLockAndSync("v1", commitMessage = "Recovered commit")
+        assertTrue(recovered is SyncResult.Synced)
+        assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Synced)
+        assertEquals("Recovered commit", gitClient.log(vaultDir, limit = 1).single().shortMessage)
+    }
+
+    @Test
+    fun `clearVaultState cancels in-flight sync and clears tracked state`() = runTest {
+        val dispatchers = testDispatchers()
+        val vaultDir = tempFolder.newFolder("vault-clear")
+        val pullEntered = CompletableDeferred<Unit>()
+        val neverComplete = CompletableDeferred<Unit>()
+
+        val fakeGit = FakeGitClient(
+            onPull = { _, _, _ ->
+                pullEntered.complete(Unit)
+                neverComplete.await()
+                PullResult.UpToDate
+            },
+        )
+        val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "Main", rootPath = vaultDir.path))
+
+        val job = launch { harness.coordinator.sync("v1") }
+        pullEntered.await()
+
+        harness.coordinator.clearVaultState("v1")
+        job.join()
+        assertEquals(VaultSyncState.Idle, harness.coordinator.observeState("v1").first())
+        assertEquals(null, harness.coordinator.lastSyncedAt("v1"))
+    }
+
+    @Test
+    fun `resolveConflict keeps Conflicts state when markResolved fails while conflicts remain`() = runTest {
+        val dispatchers = testDispatchers()
+        val vaultDir = tempFolder.newFolder("vault-resolve-fail")
+        val path = VaultPath.of("Missing.md")
+
+        val fakeGit = FakeGitClient(
+            onCommit = { _, _, _ -> CommitResult.HasConflicts(setOf(path)) },
+            onStatus = {
+                GitStatusSnapshot("main", GitRepoState.MERGING, emptyList(), setOf(path))
+            },
+            onMarkResolved = { _, _, _ ->
+                throw IllegalArgumentException("File does not exist")
+            },
+        )
+        val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "Main", rootPath = vaultDir.path))
+
+        assertEquals(SyncResult.Conflicts(setOf(path)), harness.coordinator.sync("v1"))
+        val failedResolve = harness.coordinator.resolveConflict("v1", path, deleted = false)
+        assertTrue(failedResolve is SyncResult.Error)
+        assertEquals(
+            VaultSyncState.Conflicts(fixedClock.millis(), setOf(path)),
+            harness.coordinator.observeState("v1").first(),
+        )
+    }
+
+    @Test
+    fun `syncAll skips vault removed concurrently while waiting on syncLock`() = runTest {
+        val dispatchers = testDispatchers()
+        val dir1 = tempFolder.newFolder("vault-race-1")
+        val pullEntered = CompletableDeferred<Unit>()
+        val releasePull = CompletableDeferred<Unit>()
+        var pulls = 0
+
+        val fakeGit = FakeGitClient(
+            onPull = { _, _, _ ->
+                pulls++
+                pullEntered.complete(Unit)
+                releasePull.await()
+                PullResult.UpToDate
+            },
+        )
+        val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "One", rootPath = dir1.path))
+
+        val syncAllJob = launch { harness.coordinator.syncAll() }
+        pullEntered.await()
+
+        val secondSyncAll = launch { harness.coordinator.syncAll() }
+        runCurrent()
+        harness.registry.remove("v1")
+        releasePull.complete(Unit)
+
+        syncAllJob.join()
+        secondSyncAll.join()
+        assertEquals(1, pulls)
+    }
+
     private suspend fun createPairedJGitRepos(gitClient: JGitClient): Triple<File, File, String> {
         val bareRemote = tempFolder.newFolder("remote.git")
         Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
@@ -624,6 +836,11 @@ class VaultSyncCoordinatorTest {
         private val onStatus: suspend (File) -> GitStatusSnapshot = {
             GitStatusSnapshot("main", GitRepoState.CLEAN, emptyList(), emptySet())
         },
+        private val onMarkResolved: suspend (File, VaultPath, Boolean) -> Unit = { _, _, _ -> },
+        private val onAbortMerge: suspend (File) -> Unit = {},
+        private val onSetRemoteUrl: suspend (File, String?, String) -> Unit = { _, _, _ -> },
+        private val onClearStaleLocks: suspend (File) -> Boolean = { false },
+        private val onReleaseLock: suspend (File) -> Unit = {},
     ) : GitClient {
         override suspend fun init(repoDir: File, defaultBranch: String) = Unit
         override suspend fun clone(remoteUrl: String, targetDir: File, credentials: GitCredentials, branch: String?) = Unit
@@ -641,7 +858,12 @@ class VaultSyncCoordinatorTest {
             onPush(repoDir, credentials)
         override suspend fun diffPaths(repoDir: File, fromCommit: String?, toCommit: String): Set<VaultPath> = emptySet()
         override suspend fun log(repoDir: File, limit: Int): List<GitCommit> = emptyList()
-        override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) = Unit
-        override suspend fun abortMerge(repoDir: File) = Unit
+        override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) =
+            onMarkResolved(repoDir, path, deleted)
+        override suspend fun abortMerge(repoDir: File) = onAbortMerge(repoDir)
+        override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) =
+            onSetRemoteUrl(repoDir, remoteUrl, defaultBranch)
+        override suspend fun clearStaleLocks(repoDir: File): Boolean = onClearStaleLocks(repoDir)
+        override suspend fun releaseLock(repoDir: File) = onReleaseLock(repoDir)
     }
 }

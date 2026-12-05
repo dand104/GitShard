@@ -169,6 +169,9 @@ class VaultSetupViewModelTest {
             override suspend fun log(repoDir: File, limit: Int) = emptyList<GitCommit>()
             override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) = Unit
             override suspend fun abortMerge(repoDir: File) = Unit
+            override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) = Unit
+            override suspend fun clearStaleLocks(repoDir: File) = false
+            override suspend fun releaseLock(repoDir: File) = Unit
         }
 
         val vm = VaultSetupViewModel(

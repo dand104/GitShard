@@ -13,4 +13,13 @@ sealed interface Route : NavKey {
 
     @Serializable
     data class Editor(val vaultId: String, val notePath: String) : Route
+
+    @Serializable
+    data class Conflicts(val vaultId: String) : Route
+
+    @Serializable
+    data class Settings(val vaultId: String? = null) : Route
+
+    @Serializable
+    data class GitHistory(val vaultId: String) : Route
 }

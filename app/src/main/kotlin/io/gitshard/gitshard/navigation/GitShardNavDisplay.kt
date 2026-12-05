@@ -12,9 +12,12 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import io.gitshard.gitshard.AppContainer
+import io.gitshard.gitshard.feature.conflicts.ConflictsScreen
 import io.gitshard.gitshard.feature.editor.EditorScreen
 import io.gitshard.gitshard.feature.files.FileTreeScreen
+import io.gitshard.gitshard.feature.history.GitHistoryScreen
 import io.gitshard.gitshard.feature.onboarding.VaultSetupScreen
+import io.gitshard.gitshard.feature.settings.SettingsScreen
 import io.gitshard.gitshard.ui.components.LocalSharedTransitionScope
 
 @Composable
@@ -66,6 +69,15 @@ fun GitShardNavDisplay(
                             onRequireSetup = {
                                 navigator.replaceAll(Route.VaultSetup(canNavigateBack = false))
                             },
+                            onOpenConflicts = { vaultId ->
+                                navigator.navigate(Route.Conflicts(vaultId))
+                            },
+                            onOpenSettings = { vaultId ->
+                                navigator.navigate(Route.Settings(vaultId))
+                            },
+                            onOpenHistory = { vaultId ->
+                                navigator.navigate(Route.GitHistory(vaultId))
+                            },
                         )
                     }
 
@@ -74,6 +86,46 @@ fun GitShardNavDisplay(
                             appContainer.editorViewModel(key.vaultId, key.notePath)
                         }
                         EditorScreen(
+                            viewModel = vm,
+                            onBack = { navigator.pop() },
+                        )
+                    }
+
+                    entry<Route.Conflicts> { key ->
+                        val vm = viewModel(key = "conflicts:${key.vaultId}") {
+                            appContainer.conflictsViewModel(key.vaultId)
+                        }
+                        ConflictsScreen(
+                            viewModel = vm,
+                            onBack = { navigator.pop() },
+                            onOpenEditor = { vaultId, notePath ->
+                                navigator.navigate(Route.Editor(vaultId, notePath))
+                            },
+                        )
+                    }
+
+                    entry<Route.Settings> { key ->
+                        val vm = viewModel(key = "settings:${key.vaultId.orEmpty()}") {
+                            appContainer.settingsViewModel(key.vaultId)
+                        }
+                        SettingsScreen(
+                            viewModel = vm,
+                            onBack = { navigator.pop() },
+                            onVaultDeleted = { hasRemainingVaults ->
+                                if (hasRemainingVaults) {
+                                    navigator.pop()
+                                } else {
+                                    navigator.replaceAll(Route.VaultSetup(canNavigateBack = false))
+                                }
+                            },
+                        )
+                    }
+
+                    entry<Route.GitHistory> { key ->
+                        val vm = viewModel(key = "history:${key.vaultId}") {
+                            appContainer.gitHistoryViewModel(key.vaultId)
+                        }
+                        GitHistoryScreen(
                             viewModel = vm,
                             onBack = { navigator.pop() },
                         )

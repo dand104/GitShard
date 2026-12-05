@@ -1,6 +1,11 @@
 package io.gitshard.gitshard.feature.files
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +35,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.HorizontalFloatingToolbar
@@ -40,6 +49,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -72,6 +82,8 @@ import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.data.prefs.VaultConfig
 import io.gitshard.gitshard.data.sync.VaultSyncState
+import io.gitshard.gitshard.git.GitErrorKind
+import io.gitshard.gitshard.git.SyncResult
 import io.gitshard.gitshard.ui.components.GitShardIcons
 import io.gitshard.gitshard.ui.components.LocalSharedTransitionScope
 import java.time.Instant
@@ -85,6 +97,9 @@ fun FileTreeScreen(
     onOpenNote: (vaultId: String, notePath: String) -> Unit,
     onAddVault: () -> Unit,
     onRequireSetup: () -> Unit,
+    onOpenConflicts: (vaultId: String) -> Unit,
+    onOpenSettings: (vaultId: String?) -> Unit,
+    onOpenHistory: (vaultId: String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -92,6 +107,9 @@ fun FileTreeScreen(
 
     var showCreateNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showVaultSheet by rememberSaveable { mutableStateOf(false) }
+    var showSyncStatusSheet by rememberSaveable { mutableStateOf(false) }
+    var showCommitDialog by rememberSaveable { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var selectedNotePathForMenu by rememberSaveable { mutableStateOf<String?>(null) }
     var notePathToRename by rememberSaveable { mutableStateOf<String?>(null) }
     var notePathToDelete by rememberSaveable { mutableStateOf<String?>(null) }
@@ -212,8 +230,53 @@ fun FileTreeScreen(
                     SyncStatusAction(
                         syncState = state.syncState,
                         isIndexing = state.isIndexing,
-                        onClick = viewModel::syncNow,
+                        onConflictClick = { activeVault?.let { onOpenConflicts(it.id) } },
+                        onFailedClick = { showSyncStatusSheet = true },
                     )
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(GitShardIcons.MoreVert, contentDescription = "More actions")
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Sync & Git status") },
+                                leadingIcon = { Icon(GitShardIcons.Sync, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showSyncStatusSheet = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Commit with message") },
+                                leadingIcon = { Icon(GitShardIcons.Edit, contentDescription = null) },
+                                enabled = state.syncState !is VaultSyncState.Syncing &&
+                                    state.syncState !is VaultSyncState.Conflicts,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showCommitDialog = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Commit history") },
+                                leadingIcon = { Icon(GitShardIcons.History, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    activeVault?.let { onOpenHistory(it.id) }
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Settings") },
+                                leadingIcon = { Icon(GitShardIcons.Settings, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenSettings(activeVault?.id)
+                                },
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -223,110 +286,122 @@ fun FileTreeScreen(
     ) { innerPadding ->
         val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            when {
-                !state.isInitialized ||
-                    (state.isIndexing && state.totalNoteCount == 0 && state.folders.isEmpty() && state.attachments.isEmpty()) -> {
-                    LoadingIndicator(modifier = Modifier.align(Alignment.Center))
-                }
+            SyncIssueBanner(
+                syncState = state.syncState,
+                onOpenConflicts = { activeVault?.let { onOpenConflicts(it.id) } },
+                onInspectError = { showSyncStatusSheet = true },
+            )
 
-                state.folders.isEmpty() && state.notes.isEmpty() && state.attachments.isEmpty() -> {
-                    EmptyFolderState(
-                        isRoot = state.currentFolder.isEmpty(),
-                        modifier = Modifier.align(Alignment.Center),
-                    )
-                }
-
-                else -> {
-                    LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = 4.dp,
-                            bottom = navBarBottom + 112.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(
-                            items = state.folders,
-                            key = { "folder:${it.fullPath}" },
-                        ) { folder ->
-                            FolderListRow(
-                                folder = folder,
-                                onClick = { viewModel.openFolder(folder.fullPath) },
-                            )
-                        }
-
-                        if (state.folders.isNotEmpty() && (state.notes.isNotEmpty() || state.attachments.isNotEmpty())) {
-                            item(key = "folder_note_spacer") {
-                                Spacer(modifier = Modifier.height(8.dp))
-                            }
-                        }
-
-                        items(
-                            items = state.notes,
-                            key = { "note:${it.path}" },
-                        ) { note ->
-                            NoteListRow(
-                                note = note,
-                                onClick = {
-                                    activeVault?.let { onOpenNote(it.id, note.path) }
-                                },
-                                onLongClick = { selectedNotePathForMenu = note.path },
-                            )
-                        }
-
-                        if (state.notes.isNotEmpty() && state.attachments.isNotEmpty()) {
-                            item(key = "note_attachment_spacer") {
-                                Spacer(modifier = Modifier.height(8.dp))
-                            }
-                        }
-
-                        items(
-                            items = state.attachments,
-                            key = { "file:${it.path.value}" },
-                        ) { attachment ->
-                            AttachmentListRow(
-                                attachment = attachment,
-                                onClick = { viewModel.openAttachment(attachment) },
-                            )
-                        }
-                    }
-                }
-            }
-
-            HorizontalFloatingToolbar(
-                expanded = toolbarExpanded,
-                floatingActionButton = {
-                    FloatingToolbarDefaults.StandardFloatingActionButton(
-                        onClick = { showCreateNoteDialog = true },
-                    ) {
-                        Icon(GitShardIcons.Add, contentDescription = "New note")
-                    }
-                },
-                colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 16.dp),
+                    .fillMaxWidth()
+                    .weight(1f),
             ) {
-                IconButton(onClick = viewModel::openDailyNote) {
-                    Icon(GitShardIcons.Today, contentDescription = "Daily note")
+                when {
+                    !state.isInitialized ||
+                        (state.isIndexing && state.totalNoteCount == 0 && state.folders.isEmpty() && state.attachments.isEmpty()) -> {
+                        LoadingIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
+
+                    state.folders.isEmpty() && state.notes.isEmpty() && state.attachments.isEmpty() -> {
+                        EmptyFolderState(
+                            isRoot = state.currentFolder.isEmpty(),
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = 4.dp,
+                                bottom = navBarBottom + 112.dp,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(
+                                items = state.folders,
+                                key = { "folder:${it.fullPath}" },
+                            ) { folder ->
+                                FolderListRow(
+                                    folder = folder,
+                                    onClick = { viewModel.openFolder(folder.fullPath) },
+                                )
+                            }
+
+                            if (state.folders.isNotEmpty() && (state.notes.isNotEmpty() || state.attachments.isNotEmpty())) {
+                                item(key = "folder_note_spacer") {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
+                            }
+
+                            items(
+                                items = state.notes,
+                                key = { "note:${it.path}" },
+                            ) { note ->
+                                NoteListRow(
+                                    note = note,
+                                    onClick = {
+                                        activeVault?.let { onOpenNote(it.id, note.path) }
+                                    },
+                                    onLongClick = { selectedNotePathForMenu = note.path },
+                                )
+                            }
+
+                            if (state.notes.isNotEmpty() && state.attachments.isNotEmpty()) {
+                                item(key = "note_attachment_spacer") {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                }
+                            }
+
+                            items(
+                                items = state.attachments,
+                                key = { "file:${it.path.value}" },
+                            ) { attachment ->
+                                AttachmentListRow(
+                                    attachment = attachment,
+                                    onClick = { viewModel.openAttachment(attachment) },
+                                )
+                            }
+                        }
+                    }
                 }
-                IconButton(
-                    onClick = viewModel::syncNow,
-                    enabled = state.syncState !is VaultSyncState.Syncing,
+
+                HorizontalFloatingToolbar(
+                    expanded = toolbarExpanded,
+                    floatingActionButton = {
+                        FloatingToolbarDefaults.StandardFloatingActionButton(
+                            onClick = { showCreateNoteDialog = true },
+                        ) {
+                            Icon(GitShardIcons.Add, contentDescription = "New note")
+                        }
+                    },
+                    colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 16.dp),
                 ) {
-                    Icon(GitShardIcons.Sync, contentDescription = "Sync vault")
-                }
-                IconButton(onClick = { showVaultSheet = true }) {
-                    Icon(GitShardIcons.SwapVault, contentDescription = "Switch vault")
+                    IconButton(onClick = viewModel::openDailyNote) {
+                        Icon(GitShardIcons.Today, contentDescription = "Daily note")
+                    }
+                    IconButton(
+                        onClick = viewModel::syncNow,
+                        enabled = state.syncState !is VaultSyncState.Syncing,
+                    ) {
+                        Icon(GitShardIcons.Sync, contentDescription = "Sync vault")
+                    }
+                    IconButton(onClick = { showVaultSheet = true }) {
+                        Icon(GitShardIcons.SwapVault, contentDescription = "Switch vault")
+                    }
                 }
             }
         }
@@ -418,6 +493,53 @@ fun FileTreeScreen(
                 showVaultSheet = false
                 onAddVault()
             },
+            onOpenSettings = {
+                showVaultSheet = false
+                onOpenSettings(activeVault?.id)
+            },
+        )
+    }
+
+    if (showSyncStatusSheet && activeVault != null) {
+        SyncStatusSheet(
+            vault = activeVault,
+            syncState = state.syncState,
+            lastSyncedAtEpochMillis = state.lastSyncedAtEpochMillis,
+            onDismiss = { showSyncStatusSheet = false },
+            onSyncNow = {
+                showSyncStatusSheet = false
+                viewModel.syncNow()
+            },
+            onCommitWithMessage = {
+                showSyncStatusSheet = false
+                showCommitDialog = true
+            },
+            onClearLockAndRetry = {
+                showSyncStatusSheet = false
+                viewModel.clearLockAndSync()
+            },
+            onResolveConflicts = {
+                showSyncStatusSheet = false
+                onOpenConflicts(activeVault.id)
+            },
+            onOpenSettings = {
+                showSyncStatusSheet = false
+                onOpenSettings(activeVault.id)
+            },
+            onOpenHistory = {
+                showSyncStatusSheet = false
+                onOpenHistory(activeVault.id)
+            },
+        )
+    }
+
+    if (showCommitDialog) {
+        CommitMessageDialog(
+            onDismiss = { showCommitDialog = false },
+            onConfirm = { message ->
+                showCommitDialog = false
+                viewModel.syncWithMessage(message)
+            },
         )
     }
 }
@@ -453,13 +575,14 @@ private fun rememberToolbarExpanded(listState: LazyListState): Boolean {
 private fun SyncStatusAction(
     syncState: VaultSyncState,
     isIndexing: Boolean,
-    onClick: () -> Unit,
+    onConflictClick: () -> Unit,
+    onFailedClick: () -> Unit,
 ) {
     when {
         syncState is VaultSyncState.Syncing || isIndexing -> {
             Box(
                 modifier = Modifier
-                    .padding(end = 12.dp)
+                    .padding(end = 4.dp)
                     .size(40.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -467,17 +590,109 @@ private fun SyncStatusAction(
             }
         }
 
-        syncState is VaultSyncState.Conflicts || syncState is VaultSyncState.Failed -> {
-            IconButton(onClick = onClick) {
+        syncState is VaultSyncState.Conflicts -> {
+            IconButton(onClick = onConflictClick) {
                 Icon(
                     imageVector = GitShardIcons.Warning,
-                    contentDescription = "Sync issue",
+                    contentDescription = "Resolve merge conflicts",
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+
+        syncState is VaultSyncState.Failed -> {
+            IconButton(onClick = onFailedClick) {
+                Icon(
+                    imageVector = GitShardIcons.Warning,
+                    contentDescription = "Sync error details",
                     tint = MaterialTheme.colorScheme.error,
                 )
             }
         }
 
         else -> Unit
+    }
+}
+
+@Composable
+private fun SyncIssueBanner(
+    syncState: VaultSyncState,
+    onOpenConflicts: () -> Unit,
+    onInspectError: () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = syncState is VaultSyncState.Conflicts || syncState is VaultSyncState.Failed,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+    ) {
+        when (syncState) {
+            is VaultSyncState.Conflicts -> {
+                val preview = syncState.paths.take(2).joinToString(", ") { it.name }
+                val extra = if (syncState.paths.size > 2) " +${syncState.paths.size - 2}" else ""
+                Surface(
+                    onClick = onOpenConflicts,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(GitShardIcons.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Merge conflicts in ${syncState.paths.size} file(s)",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            if (preview.isNotEmpty()) {
+                                Text(
+                                    text = "$preview$extra",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Text("Resolve", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            is VaultSyncState.Failed -> {
+                Surface(
+                    onClick = onInspectError,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(GitShardIcons.Warning, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = syncState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("Details", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            else -> Unit
+        }
     }
 }
 
@@ -774,6 +989,7 @@ private fun VaultSwitcherSheet(
     onDismiss: () -> Unit,
     onSelectVault: (String) -> Unit,
     onAddVault: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -818,12 +1034,241 @@ private fun VaultSwitcherSheet(
             ) {
                 Text("Add or clone vault")
             }
+            ListItem(
+                leadingContent = { Icon(GitShardIcons.Settings, contentDescription = null) },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable(onClick = onOpenSettings),
+            ) {
+                Text("Settings")
+            }
         }
     }
 }
 
+@Composable
+private fun SyncStatusSheet(
+    vault: VaultConfig,
+    syncState: VaultSyncState,
+    lastSyncedAtEpochMillis: Long?,
+    onDismiss: () -> Unit,
+    onSyncNow: () -> Unit,
+    onCommitWithMessage: () -> Unit,
+    onClearLockAndRetry: () -> Unit,
+    onResolveConflicts: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenHistory: () -> Unit,
+) {
+    val lastSyncLabel = remember(lastSyncedAtEpochMillis) {
+        lastSyncedAtEpochMillis?.let { formatDateTime(it) } ?: "Not synced in this session"
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Sync & Git status",
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Text(
+                text = vault.remoteUrl ?: "Local repository (no remote configured)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "Branch: ${vault.defaultBranch} • Last sync: $lastSyncLabel",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            when (syncState) {
+                is VaultSyncState.Failed -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = "Last sync failed (${formatDateTime(syncState.atEpochMillis)})",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = syncState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+
+                    if (syncState.errorKind == GitErrorKind.LOCK) {
+                        Button(
+                            onClick = onClearLockAndRetry,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Clear stale Git lock & retry")
+                        }
+                    } else {
+                        Button(
+                            onClick = onSyncNow,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Retry sync")
+                        }
+                    }
+
+                    if (vault.remoteUrl != null || syncState.errorKind == GitErrorKind.AUTH) {
+                        OutlinedButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Update token in Settings")
+                        }
+                    }
+                }
+
+                is VaultSyncState.Conflicts -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "${syncState.paths.size} file(s) have unresolved merge conflicts.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                    Button(
+                        onClick = onResolveConflicts,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Resolve conflicts")
+                    }
+                }
+
+                else -> {
+                    val summary = when (syncState) {
+                        VaultSyncState.Idle -> "Ready"
+                        is VaultSyncState.Syncing -> "Syncing (${syncState.phase.name.lowercase()})…"
+                        is VaultSyncState.Synced -> when (val r = syncState.result) {
+                            SyncResult.UpToDate -> "Up to date"
+                            is SyncResult.Synced -> buildString {
+                                append("Synced")
+                                if (r.pulledPaths.isNotEmpty()) append(" • ${r.pulledPaths.size} pulled")
+                                if (r.pushed) append(" • pushed")
+                            }
+                            else -> "Synced"
+                        }
+                        else -> ""
+                    }
+                    Text(
+                        text = "Status: $summary",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onSyncNow,
+                            enabled = syncState !is VaultSyncState.Syncing,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Sync now")
+                        }
+                        OutlinedButton(
+                            onClick = onCommitWithMessage,
+                            enabled = syncState !is VaultSyncState.Syncing,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Commit…")
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            ListItem(
+                leadingContent = { Icon(GitShardIcons.History, contentDescription = null) },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable(onClick = onOpenHistory),
+            ) {
+                Text("Commit history")
+            }
+            ListItem(
+                leadingContent = { Icon(GitShardIcons.Settings, contentDescription = null) },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable(onClick = onOpenSettings),
+            ) {
+                Text("Vault & app settings")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommitMessageDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var message by rememberSaveable { mutableStateOf("") }
+    val canConfirm = message.trim().isNotEmpty()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Commit & sync") },
+        text = {
+            OutlinedTextField(
+                value = message,
+                onValueChange = { message = it },
+                label = { Text("Commit message") },
+                placeholder = { Text("Update notes") },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = { if (canConfirm) onConfirm(message) },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(message) },
+                enabled = canConfirm,
+            ) {
+                Text("Commit & sync")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
 @Volatile
 private var cachedShortDateFormatter: Pair<Locale, DateTimeFormatter>? = null
+@Volatile
+private var cachedDateTimeFormatter: Pair<Locale, DateTimeFormatter>? = null
 
 private fun formatShortDate(epochMillis: Long): String {
     if (epochMillis <= 0L) return ""
@@ -833,6 +1278,18 @@ private fun formatShortDate(epochMillis: Long): String {
         ?.second
         ?: DateTimeFormatter.ofPattern("d MMM", locale).also {
             cachedShortDateFormatter = locale to it
+        }
+    return formatter.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
+}
+
+private fun formatDateTime(epochMillis: Long): String {
+    if (epochMillis <= 0L) return ""
+    val locale = Locale.getDefault()
+    val formatter = cachedDateTimeFormatter
+        ?.takeIf { it.first == locale }
+        ?.second
+        ?: DateTimeFormatter.ofPattern("d MMM, HH:mm", locale).also {
+            cachedDateTimeFormatter = locale to it
         }
     return formatter.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
 }
