@@ -11,6 +11,7 @@ import io.gitshard.gitshard.data.SaveNoteResult
 import io.gitshard.gitshard.data.VaultFileEntry
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.sync.VaultExternalChange
+import io.gitshard.gitshard.git.SyncResult
 import io.gitshard.gitshard.testutil.InMemoryDataStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -340,6 +341,54 @@ class EditorViewModelTest {
 
         assertNull(discardedGateway.diskContent)
         assertTrue(discardedGateway.conflictCopies.isEmpty())
+    }
+
+    @Test
+    fun `syncNow flushes unsaved edits before syncing and refuses sync during unresolved conflict`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+
+        val path = VaultPath.of("Notes/Plan.md")
+        val gateway = FakeNoteGateway(diskContent = "Initial")
+        var diskAtSyncTime: String? = null
+        var syncCalls = 0
+
+        val vm = EditorViewModel(
+            vaultId = "v1",
+            notePath = path,
+            gateway = gateway,
+            syncVaultAction = {
+                syncCalls++
+                diskAtSyncTime = gateway.diskContent
+                SyncResult.Synced(commitId = "c1", pulledPaths = emptySet(), pushed = true)
+            },
+            appPreferences = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences())),
+            appScope = backgroundScope,
+            dispatchers = dispatchers,
+        )
+        val events = ArrayList<EditorEvent>()
+        val eventJob = launch { vm.events.collect(events::add) }
+        runCurrent()
+
+        vm.textFieldState.edit { append(" + instant") }
+        Snapshot.sendApplyNotifications()
+        vm.syncNow()
+        runCurrent()
+
+        assertEquals(1, syncCalls)
+        assertEquals("Initial + instant", diskAtSyncTime)
+        assertEquals(listOf(EditorEvent.ShowMessage("Synced")), events)
+
+        gateway.diskContent = "Remote change"
+        vm.textFieldState.edit { append(" + conflict") }
+        Snapshot.sendApplyNotifications()
+        vm.syncNow()
+        runCurrent()
+
+        assertEquals(1, syncCalls)
+        assertTrue(vm.uiState.value.externalChange is ExternalFileChange.ModifiedOnDisk)
+        eventJob.cancel()
     }
 
     private class FakeNoteGateway(

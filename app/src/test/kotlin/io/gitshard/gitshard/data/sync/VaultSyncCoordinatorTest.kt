@@ -49,7 +49,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultSyncCoordinatorTest {
@@ -268,83 +268,163 @@ class VaultSyncCoordinatorTest {
     }
 
     @Test
-    fun `debounces rapid edits preserves in-flight sync and survives transient errors`() = runTest {
+    fun `batches foreground edits on session interval without resetting on new edits and recovers from transient errors`() = runTest {
         val dispatchers = testDispatchers()
-        val vaultDir = tempFolder.newFolder("vault-debounce")
-        val pullGate = CompletableDeferred<Unit>()
-        val pullEntered = CompletableDeferred<Unit>()
+        val vaultDir = tempFolder.newFolder("vault-session-interval")
         var syncCount = 0
 
         val fakeGit = FakeGitClient(
             onPull = { _, _, _ ->
                 syncCount++
-                when (syncCount) {
-                    1 -> {
-                        pullEntered.complete(Unit)
-                        pullGate.await()
-                        PullResult.UpToDate
-                    }
-                    2 -> throw GitException(GitErrorKind.NETWORK, "Offline")
-                    else -> PullResult.UpToDate
-                }
+                if (syncCount == 1) throw GitException(GitErrorKind.NETWORK, "Offline")
+                PullResult.UpToDate
             },
         )
         val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
-        harness.prefs.setSyncDebounceMillis(2_000L)
+        harness.prefs.setSessionSyncIntervalMinutes(5)
         harness.registry.upsert(VaultConfig(id = "v1", name = "Main", rootPath = vaultDir.path))
+        harness.coordinator.onAppForeground()
+        runCurrent()
 
-        harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(1_000L.milliseconds)
+        harness.coordinator.markVaultDirty("v1")
+        runCurrent()
+        assertTrue(harness.coordinator.observeHasPendingChanges("v1").first())
+        advanceTimeBy(3.minutes)
         runCurrent()
         assertEquals(0, syncCount)
 
-        // Second edit resets timer.
-        harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(1_500L.milliseconds)
-        runCurrent()
-        assertEquals(0, syncCount)
-
-        // First debounced sync starts and suspends inside pull.
-        advanceTimeBy(500L.milliseconds)
-        runCurrent()
-        pullEntered.await()
-        assertEquals(1, syncCount)
-
-        // Edit while in-flight must NOT cancel current sync and schedules follow-up.
-        harness.coordinator.scheduleDebouncedSync("v1")
-        pullGate.complete(Unit)
+        // Additional edits during the same session do not push back the backup deadline.
+        harness.coordinator.markVaultDirty("v1")
+        advanceTimeBy(2.minutes)
         runCurrent()
         assertEquals(1, syncCount)
+        assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Failed)
+        assertTrue(harness.coordinator.observeHasPendingChanges("v1").first())
 
-        // Second debounced sync throws GitException(NETWORK) — must set Failed and keep scope alive.
-        advanceTimeBy(2_000L.milliseconds)
+        // Retryable failure re-arms for the next interval and clears pending state on recovery.
+        advanceTimeBy(5.minutes)
         runCurrent()
         assertEquals(2, syncCount)
-        assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Failed)
-
-        // Third debounced sync still runs and recovers.
-        harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(2_000L.milliseconds)
-        runCurrent()
-        assertEquals(3, syncCount)
         assertTrue(harness.coordinator.observeState("v1").first() is VaultSyncState.Synced)
+        assertFalse(harness.coordinator.observeHasPendingChanges("v1").first())
 
-        // Manual sync cancels pending debounce timer.
-        harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(500L.milliseconds)
+        // Manual sync cancels pending session timer and clears dirty state.
+        harness.coordinator.markVaultDirty("v1")
+        advanceTimeBy(2.minutes)
         runCurrent()
         assertEquals(SyncResult.UpToDate, harness.coordinator.sync("v1"))
-        assertEquals(4, syncCount)
-        advanceTimeBy(3_000L.milliseconds)
+        assertEquals(3, syncCount)
+        assertFalse(harness.coordinator.observeHasPendingChanges("v1").first())
+        advanceTimeBy(10.minutes)
         runCurrent()
-        assertEquals(4, syncCount)
+        assertEquals(3, syncCount)
+    }
 
-        // Disabling autoSync suppresses debounced syncs.
-        harness.prefs.setAutoSyncEnabled(false)
-        harness.coordinator.scheduleDebouncedSync("v1")
-        advanceTimeBy(5_000L.milliseconds)
+    @Test
+    fun `enqueues delayed background session sync on stop cancels on quick return and respects autoSync settings`() = runTest {
+        val dispatchers = testDispatchers()
+        val localDir = tempFolder.newFolder("vault-local-bg")
+        val remoteDir = tempFolder.newFolder("vault-remote-bg")
+        val scheduler = RecordingBackgroundSyncScheduler()
+        var syncCalls = 0
+
+        val fakeGit = FakeGitClient(
+            onPull = { _, _, _ ->
+                syncCalls++
+                PullResult.UpToDate
+            },
+        )
+        val harness = createHarness(
+            gitClient = fakeGit,
+            dispatchers = dispatchers,
+            backgroundScheduler = scheduler,
+        )
+        harness.prefs.setSessionSyncIntervalMinutes(10)
+        harness.registry.upsert(VaultConfig(id = "local", name = "Local", rootPath = localDir.path))
+        harness.registry.upsert(
+            VaultConfig(
+                id = "remote",
+                name = "Remote",
+                rootPath = remoteDir.path,
+                remoteUrl = "https://example.com/vault.git",
+            ),
+        )
+
+        harness.coordinator.onAppForeground()
         runCurrent()
-        assertEquals(4, syncCount)
+        assertEquals(1, scheduler.cancelCalls)
+
+        // Leaving with no dirty vaults does not schedule background work.
+        harness.coordinator.onAppBackground()
+        runCurrent()
+        assertTrue(scheduler.enqueued.isEmpty())
+
+        harness.coordinator.onAppForeground()
+        runCurrent()
+        harness.coordinator.markVaultDirty("local")
+        runCurrent()
+
+        // Leaving with only a local-only vault schedules background sync without network requirement.
+        harness.coordinator.onAppBackground()
+        runCurrent()
+        assertEquals(1, scheduler.enqueued.size)
+        assertEquals(setOf("local"), scheduler.enqueued.last().vaultIds)
+        assertEquals(VaultSyncCoordinator.BACKGROUND_SYNC_DELAY_SECONDS, scheduler.enqueued.last().delaySeconds)
+        assertFalse(scheduler.enqueued.last().requiresNetwork)
+
+        // Quick return to app cancels delayed WorkManager task without committing.
+        val cancelsBeforeReturn = scheduler.cancelCalls
+        harness.coordinator.onAppForeground()
+        runCurrent()
+        assertEquals(cancelsBeforeReturn + 1, scheduler.cancelCalls)
+        assertEquals(0, syncCalls)
+
+        // Late disk flush after ON_STOP still enqueues WorkManager task including remote network requirement.
+        harness.coordinator.onAppBackground()
+        runCurrent()
+        harness.coordinator.markVaultDirty("remote")
+        runCurrent()
+        val latest = scheduler.enqueued.last()
+        assertEquals(setOf("local", "remote"), latest.vaultIds)
+        assertTrue(latest.requiresNetwork)
+
+        // Setting session interval to Off disables foreground timer while keeping background sync.
+        harness.coordinator.onAppForeground()
+        harness.prefs.setSessionSyncIntervalMinutes(0)
+        runCurrent()
+        advanceTimeBy(20.minutes)
+        runCurrent()
+        assertEquals(0, syncCalls)
+
+        // Disabling autoSync suppresses background enqueue and cancels pending session work.
+        harness.prefs.setAutoSyncEnabled(false)
+        runCurrent()
+        val enqueuedBeforeDisable = scheduler.enqueued.size
+        harness.coordinator.onAppBackground()
+        runCurrent()
+        assertEquals(enqueuedBeforeDisable, scheduler.enqueued.size)
+    }
+
+    @Test
+    fun `syncVaults syncs only requested vaults`() = runTest {
+        val dispatchers = testDispatchers()
+        val dir1 = tempFolder.newFolder("vault-s1")
+        val dir2 = tempFolder.newFolder("vault-s2")
+        val syncedDirs = ArrayList<String>()
+
+        val fakeGit = FakeGitClient(
+            onPull = { dir, _, _ ->
+                syncedDirs.add(dir.name)
+                PullResult.UpToDate
+            },
+        )
+        val harness = createHarness(gitClient = fakeGit, dispatchers = dispatchers)
+        harness.registry.upsert(VaultConfig(id = "v1", name = "One", rootPath = dir1.path))
+        harness.registry.upsert(VaultConfig(id = "v2", name = "Two", rootPath = dir2.path))
+
+        val results = harness.coordinator.syncVaults(listOf("v2", "missing"))
+        assertEquals(setOf("v2"), results.keys)
+        assertEquals(listOf("vault-s2"), syncedDirs)
     }
 
     @Test
@@ -792,6 +872,7 @@ class VaultSyncCoordinatorTest {
         gitClient: GitClient,
         dispatchers: AppDispatchers,
         lockManager: VaultLockManager = VaultLockManager(),
+        backgroundScheduler: BackgroundSyncScheduler = NoOpBackgroundSyncScheduler,
         failDecrypt: Boolean = false,
         onReindex: suspend (String, File, Collection<VaultPath>) -> Unit = { _, _, _ -> },
     ): Harness {
@@ -814,6 +895,7 @@ class VaultSyncCoordinatorTest {
             reindexPaths = onReindex,
             scope = backgroundScope,
             lockManager = lockManager,
+            backgroundScheduler = backgroundScheduler,
             dispatchers = dispatchers,
             clock = fixedClock,
         )
@@ -826,6 +908,38 @@ class VaultSyncCoordinatorTest {
         val credentials: CredentialsStore,
         val coordinator: VaultSyncCoordinator,
     )
+
+    private data class EnqueuedSessionSync(
+        val vaultIds: Set<String>,
+        val delaySeconds: Long,
+        val syncOnMeteredNetwork: Boolean,
+        val requiresNetwork: Boolean,
+    )
+
+    private class RecordingBackgroundSyncScheduler : BackgroundSyncScheduler {
+        val enqueued = ArrayList<EnqueuedSessionSync>()
+        var cancelCalls = 0
+
+        override fun enqueueSessionSync(
+            vaultIds: Collection<String>,
+            delaySeconds: Long,
+            syncOnMeteredNetwork: Boolean,
+            requiresNetwork: Boolean,
+        ) {
+            enqueued.add(
+                EnqueuedSessionSync(
+                    vaultIds = vaultIds.toSet(),
+                    delaySeconds = delaySeconds,
+                    syncOnMeteredNetwork = syncOnMeteredNetwork,
+                    requiresNetwork = requiresNetwork,
+                ),
+            )
+        }
+
+        override fun cancelSessionSync() {
+            cancelCalls++
+        }
+    }
 
     private class FakeGitClient(
         private val onIsRepo: (File) -> Boolean = { true },

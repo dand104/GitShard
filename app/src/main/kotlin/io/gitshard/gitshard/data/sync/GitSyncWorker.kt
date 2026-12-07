@@ -9,6 +9,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -32,17 +33,29 @@ class GitSyncWorker(
             return Result.success()
         }
 
-        val targetVaultId = inputData.getString(KEY_VAULT_ID)?.takeIf { it.isNotBlank() }
-        val results = if (targetVaultId != null) {
-            listOf(syncCoordinator.sync(targetVaultId))
-        } else {
-            syncCoordinator.syncAll().values
+        val targetVaultIds = inputData.getStringArray(KEY_VAULT_IDS)
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            .orEmpty()
+        val results = when {
+            targetVaultIds.isNotEmpty() -> syncCoordinator.syncVaults(targetVaultIds).values
+            else -> {
+                val targetVaultId = inputData.getString(KEY_VAULT_ID)?.takeIf { it.isNotBlank() }
+                if (targetVaultId != null) {
+                    listOf(syncCoordinator.sync(targetVaultId))
+                } else if (!forceRun && syncCoordinator.isAppInForeground()) {
+                    return Result.success()
+                } else {
+                    syncCoordinator.syncAll().values
+                }
+            }
         }
         return resolveWorkResult(results, runAttemptCount)
     }
 
     companion object {
         const val KEY_VAULT_ID = "vault_id"
+        const val KEY_VAULT_IDS = "vault_ids"
         const val KEY_FORCE = "force"
         internal const val MAX_RETRY_ATTEMPTS = 3
 
@@ -81,8 +94,56 @@ class GitSyncWorkerFactory(
     }
 }
 
+interface BackgroundSyncScheduler {
+    fun enqueueSessionSync(
+        vaultIds: Collection<String>,
+        delaySeconds: Long,
+        syncOnMeteredNetwork: Boolean,
+        requiresNetwork: Boolean,
+    )
+
+    fun cancelSessionSync()
+}
+
+internal object NoOpBackgroundSyncScheduler : BackgroundSyncScheduler {
+    override fun enqueueSessionSync(
+        vaultIds: Collection<String>,
+        delaySeconds: Long,
+        syncOnMeteredNetwork: Boolean,
+        requiresNetwork: Boolean,
+    ) = Unit
+
+    override fun cancelSessionSync() = Unit
+}
+
+class WorkManagerSyncScheduler(
+    context: Context,
+) : BackgroundSyncScheduler {
+    private val appContext = context.applicationContext
+
+    override fun enqueueSessionSync(
+        vaultIds: Collection<String>,
+        delaySeconds: Long,
+        syncOnMeteredNetwork: Boolean,
+        requiresNetwork: Boolean,
+    ) {
+        GitSyncScheduler.enqueueSessionSync(
+            workManager = WorkManager.getInstance(appContext),
+            vaultIds = vaultIds,
+            delaySeconds = delaySeconds,
+            syncOnMeteredNetwork = syncOnMeteredNetwork,
+            requiresNetwork = requiresNetwork,
+        )
+    }
+
+    override fun cancelSessionSync() {
+        GitSyncScheduler.cancelSessionSync(WorkManager.getInstance(appContext))
+    }
+}
+
 object GitSyncScheduler {
     const val PERIODIC_WORK_NAME = "gitshard_periodic_sync"
+    const val SESSION_WORK_NAME = "gitshard_session_sync"
     const val ONE_TIME_WORK_ALL = "gitshard_sync_all"
     const val ONE_TIME_WORK_PREFIX = "gitshard_sync_vault_"
     const val WORK_TAG = "gitshard_sync"
@@ -124,25 +185,79 @@ object GitSyncScheduler {
         vaultId: String? = null,
         syncOnMeteredNetwork: Boolean = true,
         force: Boolean = true,
+        initialDelaySeconds: Long = 0L,
+        policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP,
     ) {
+        val request = buildOneTimeRequest(
+            inputData = buildInputData(vaultId = vaultId, vaultIds = emptyList(), force = force),
+            syncOnMeteredNetwork = syncOnMeteredNetwork,
+            requiresNetwork = true,
+            initialDelaySeconds = initialDelaySeconds,
+        )
+        workManager.enqueueUniqueWork(uniqueWorkName(vaultId), policy, request)
+    }
+
+    fun enqueueSessionSync(
+        workManager: WorkManager,
+        vaultIds: Collection<String>,
+        delaySeconds: Long,
+        syncOnMeteredNetwork: Boolean = true,
+        requiresNetwork: Boolean = true,
+    ) {
+        val normalized = vaultIds.filter { it.isNotBlank() }.distinct()
+        if (normalized.isEmpty()) return
+
+        val request = buildOneTimeRequest(
+            inputData = buildInputData(vaultId = null, vaultIds = normalized, force = false),
+            syncOnMeteredNetwork = syncOnMeteredNetwork,
+            requiresNetwork = requiresNetwork,
+            initialDelaySeconds = delaySeconds.coerceAtLeast(0L),
+        )
+        workManager.enqueueUniqueWork(SESSION_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+    }
+
+    fun cancelSessionSync(workManager: WorkManager) {
+        workManager.cancelUniqueWork(SESSION_WORK_NAME)
+    }
+
+    private fun buildOneTimeRequest(
+        inputData: Data,
+        syncOnMeteredNetwork: Boolean,
+        requiresNetwork: Boolean,
+        initialDelaySeconds: Long,
+    ): OneTimeWorkRequest {
         val constraints = Constraints.Builder()
-            .setRequiredNetworkType(networkTypeFor(syncOnMeteredNetwork))
+            .apply {
+                if (requiresNetwork) {
+                    setRequiredNetworkType(networkTypeFor(syncOnMeteredNetwork))
+                }
+            }
             .build()
 
-        val request = OneTimeWorkRequestBuilder<GitSyncWorker>()
+        return OneTimeWorkRequestBuilder<GitSyncWorker>()
             .setConstraints(constraints)
-            .setInputData(buildInputData(vaultId = vaultId, force = force))
+            .setInputData(inputData)
+            .apply {
+                if (initialDelaySeconds > 0L) {
+                    setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+                }
+            }
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, INITIAL_BACKOFF_SECONDS, TimeUnit.SECONDS)
             .addTag(WORK_TAG)
             .build()
-
-        workManager.enqueueUniqueWork(uniqueWorkName(vaultId), ExistingWorkPolicy.KEEP, request)
     }
 
-    private fun buildInputData(vaultId: String?, force: Boolean): Data =
+    private fun buildInputData(
+        vaultId: String?,
+        vaultIds: List<String>,
+        force: Boolean,
+    ): Data =
         Data.Builder()
             .putBoolean(GitSyncWorker.KEY_FORCE, force)
-            .apply { if (!vaultId.isNullOrBlank()) putString(GitSyncWorker.KEY_VAULT_ID, vaultId) }
+            .apply {
+                if (!vaultId.isNullOrBlank()) putString(GitSyncWorker.KEY_VAULT_ID, vaultId)
+                if (vaultIds.isNotEmpty()) putStringArray(GitSyncWorker.KEY_VAULT_IDS, vaultIds.toTypedArray())
+            }
             .build()
 
     private fun uniqueWorkName(vaultId: String?): String =

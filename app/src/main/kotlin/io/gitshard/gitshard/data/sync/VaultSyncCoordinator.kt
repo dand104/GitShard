@@ -7,6 +7,7 @@ import io.gitshard.gitshard.core.VaultMutationKind
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.VaultIndexer
 import io.gitshard.gitshard.data.prefs.AppPreferences
+import io.gitshard.gitshard.data.prefs.AppSettings
 import io.gitshard.gitshard.data.prefs.CredentialsReadResult
 import io.gitshard.gitshard.data.prefs.CredentialsStore
 import io.gitshard.gitshard.data.prefs.VaultConfig
@@ -36,6 +37,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -49,6 +52,8 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
 enum class SyncPhase {
@@ -95,6 +100,7 @@ class VaultSyncCoordinator internal constructor(
     private val reindexPaths: suspend (vaultId: String, vaultRoot: File, paths: Collection<VaultPath>) -> Unit,
     private val scope: CoroutineScope,
     private val lockManager: VaultLockManager = VaultLockManager(),
+    private val backgroundScheduler: BackgroundSyncScheduler = NoOpBackgroundSyncScheduler,
     private val dispatchers: AppDispatchers = AppDispatchers(),
     private val clock: Clock = Clock.systemDefaultZone(),
 ) {
@@ -106,6 +112,7 @@ class VaultSyncCoordinator internal constructor(
         indexer: VaultIndexer,
         scope: CoroutineScope,
         lockManager: VaultLockManager = VaultLockManager(),
+        backgroundScheduler: BackgroundSyncScheduler = NoOpBackgroundSyncScheduler,
         dispatchers: AppDispatchers = AppDispatchers(),
         clock: Clock = Clock.systemDefaultZone(),
     ) : this(
@@ -118,19 +125,47 @@ class VaultSyncCoordinator internal constructor(
         },
         scope = scope,
         lockManager = lockManager,
+        backgroundScheduler = backgroundScheduler,
         dispatchers = dispatchers,
         clock = clock,
     )
 
     private val syncLocks = ConcurrentHashMap<String, Mutex>()
-    private val debounceJobs = ConcurrentHashMap<String, Job>()
+    private val sessionTimerJobs = ConcurrentHashMap<String, Job>()
     private val activeSyncJobs = ConcurrentHashMap<String, Job>()
+    private val dirtySinceEpochMillis = ConcurrentHashMap<String, Long>()
+    private val isInForeground = AtomicBoolean(false)
+    private val lifecycleGeneration = AtomicLong(0L)
+    private val lifecycleMutex = Mutex()
     private val _syncStates = MutableStateFlow(emptyMap<String, VaultSyncState>())
     private val _lastSyncedAt = MutableStateFlow(emptyMap<String, Long>())
+    private val _dirtyVaults = MutableStateFlow(emptySet<String>())
     private val _externalChanges = MutableSharedFlow<VaultExternalChange>(extraBufferCapacity = 64)
 
     val syncStates = _syncStates.asStateFlow()
     val externalChanges: SharedFlow<VaultExternalChange> = _externalChanges.asSharedFlow()
+
+    init {
+        scope.launch(dispatchers.io) {
+            appPreferences.settings
+                .distinctUntilChangedBy { it.autoSyncEnabled to it.sessionSyncIntervalMinutes }
+                .drop(1)
+                .collect { settings ->
+                    lifecycleMutex.withLock {
+                        if (!settings.autoSyncEnabled) {
+                            cancelAllForegroundTimers()
+                            backgroundScheduler.cancelSessionSync()
+                        } else if (settings.sessionSyncIntervalMinutes <= AppSettings.SESSION_SYNC_DISABLED) {
+                            cancelAllForegroundTimers()
+                        } else if (isInForeground.get()) {
+                            for (vaultId in dirtySinceEpochMillis.keys) {
+                                armForegroundTimerLocked(vaultId, settings, replaceExisting = true)
+                            }
+                        }
+                    }
+                }
+        }
+    }
 
     fun observeState(vaultId: String): Flow<VaultSyncState> =
         syncStates.map { it[vaultId] ?: VaultSyncState.Idle }.distinctUntilChanged()
@@ -138,29 +173,61 @@ class VaultSyncCoordinator internal constructor(
     fun observeLastSyncedAt(vaultId: String): Flow<Long?> =
         _lastSyncedAt.map { it[vaultId] }.distinctUntilChanged()
 
+    fun observeHasPendingChanges(vaultId: String): Flow<Boolean> =
+        _dirtyVaults.map { vaultId in it }.distinctUntilChanged()
+
     fun lastSyncedAt(vaultId: String): Long? = _lastSyncedAt.value[vaultId]
 
-    fun scheduleDebouncedSync(vaultId: String) {
-        val newJob = scope.launch(dispatchers.io, start = CoroutineStart.LAZY) {
-            val self = coroutineContext[Job]
-            val settings = appPreferences.current()
-            if (!settings.autoSyncEnabled) return@launch
-            delay(settings.syncDebounceMillis.milliseconds)
-            if (self != null) {
-                debounceJobs.remove(vaultId, self)
+    fun isAppInForeground(): Boolean = isInForeground.get()
+
+    fun markVaultDirty(vaultId: String) {
+        dirtySinceEpochMillis.putIfAbsent(vaultId, clock.millis())
+        _dirtyVaults.update { it + vaultId }
+        scope.launch(dispatchers.io) {
+            lifecycleMutex.withLock {
+                val settings = appPreferences.current()
+                if (!settings.autoSyncEnabled) return@withLock
+                if (isInForeground.get()) {
+                    armForegroundTimerLocked(vaultId, settings)
+                } else if (activeSyncJobs.isEmpty()) {
+                    enqueueBackgroundSyncForDirtyVaultsLocked(settings)
+                }
             }
-            if (!appPreferences.current().autoSyncEnabled) return@launch
-            syncInternal(vaultId = vaultId, commitMessage = null, cancelPendingDebounce = false)
         }
-        newJob.invokeOnCompletion {
-            debounceJobs.remove(vaultId, newJob)
+    }
+
+    fun onAppForeground() {
+        isInForeground.set(true)
+        val gen = lifecycleGeneration.incrementAndGet()
+        scope.launch(dispatchers.io) {
+            lifecycleMutex.withLock {
+                if (lifecycleGeneration.get() != gen) return@withLock
+                backgroundScheduler.cancelSessionSync()
+                val settings = appPreferences.current()
+                if (!settings.autoSyncEnabled || settings.sessionSyncIntervalMinutes <= AppSettings.SESSION_SYNC_DISABLED) {
+                    return@withLock
+                }
+                for (vaultId in dirtySinceEpochMillis.keys) {
+                    armForegroundTimerLocked(vaultId, settings)
+                }
+            }
         }
-        debounceJobs.put(vaultId, newJob)?.cancel()
-        newJob.start()
+    }
+
+    fun onAppBackground() {
+        isInForeground.set(false)
+        val gen = lifecycleGeneration.incrementAndGet()
+        cancelAllForegroundTimers()
+        scope.launch(dispatchers.io) {
+            lifecycleMutex.withLock {
+                if (lifecycleGeneration.get() != gen) return@withLock
+                enqueueBackgroundSyncForDirtyVaultsLocked()
+            }
+        }
     }
 
     suspend fun clearVaultState(vaultId: String) {
-        cancelDebouncedSync(vaultId)
+        clearDirty(vaultId)
         activeSyncJobs[vaultId]?.cancelAndJoin()
         withContext(dispatchers.io) {
             val syncMutex = syncLocks[vaultId]
@@ -174,6 +241,11 @@ class VaultSyncCoordinator internal constructor(
             }
             _lastSyncedAt.update { it - vaultId }
             _syncStates.update { it - vaultId }
+            lifecycleMutex.withLock {
+                if (dirtySinceEpochMillis.isEmpty() && !isInForeground.get()) {
+                    backgroundScheduler.cancelSessionSync()
+                }
+            }
         }
     }
 
@@ -183,7 +255,7 @@ class VaultSyncCoordinator internal constructor(
     ): SyncResult = syncInternal(
         vaultId = vaultId,
         commitMessage = commitMessage,
-        cancelPendingDebounce = true,
+        cancelPendingTimer = true,
     )
 
     suspend fun loadConflicts(vaultId: String): List<ConflictFile> = withSyncLock(vaultId) {
@@ -215,7 +287,7 @@ class VaultSyncCoordinator internal constructor(
         deleted: Boolean,
         resolvedContent: String? = null,
     ): SyncResult = withSyncLock(vaultId) {
-        cancelDebouncedSync(vaultId)
+        cancelForegroundTimer(vaultId)
         val vault = vaultRegistry.getVault(vaultId)
             ?: return@withSyncLock SyncResult.Error("Vault '$vaultId' is not registered")
 
@@ -271,7 +343,7 @@ class VaultSyncCoordinator internal constructor(
     }
 
     suspend fun abortMerge(vaultId: String): SyncResult = withSyncLock(vaultId) {
-        cancelDebouncedSync(vaultId)
+        cancelForegroundTimer(vaultId)
         val vault = vaultRegistry.getVault(vaultId)
             ?: return@withSyncLock SyncResult.Error("Vault '$vaultId' is not registered")
 
@@ -301,6 +373,7 @@ class VaultSyncCoordinator internal constructor(
                     )
                 }
             }
+            clearDirty(vaultId)
             updateState(vaultId, VaultSyncState.Idle)
             SyncResult.UpToDate
         } catch (e: CancellationException) {
@@ -318,7 +391,7 @@ class VaultSyncCoordinator internal constructor(
         commitMessage: String? = null,
     ): SyncResult {
         val lockClearError = withSyncLock(vaultId) {
-            cancelDebouncedSync(vaultId)
+            cancelForegroundTimer(vaultId)
             val vault = vaultRegistry.getVault(vaultId)
                 ?: return@withSyncLock SyncResult.Error("Vault '$vaultId' is not registered")
 
@@ -351,7 +424,7 @@ class VaultSyncCoordinator internal constructor(
         remoteUrl: String?,
         defaultBranch: String,
     ) = withSyncLock(vaultId) {
-        cancelDebouncedSync(vaultId)
+        cancelForegroundTimer(vaultId)
         val vault = vaultRegistry.getVault(vaultId)
             ?: throw IllegalStateException("Vault '$vaultId' is not registered")
         if (!vault.rootDir.isDirectory || !gitClient.isGitRepository(vault.rootDir)) {
@@ -366,28 +439,31 @@ class VaultSyncCoordinator internal constructor(
         }
     }
 
-    suspend fun syncAll(): Map<String, SyncResult> {
-        val vaults = vaultRegistry.getAllVaults()
-        val results = LinkedHashMap<String, SyncResult>(vaults.size)
-        for (vault in vaults) {
-            withSyncLock(vault.id) {
-                val current = vaultRegistry.getVault(vault.id) ?: return@withSyncLock
+    suspend fun syncVaults(vaultIds: Collection<String>): Map<String, SyncResult> {
+        val distinctIds = vaultIds.distinct()
+        val results = LinkedHashMap<String, SyncResult>(distinctIds.size)
+        for (vaultId in distinctIds) {
+            withSyncLock(vaultId) {
+                val current = vaultRegistry.getVault(vaultId) ?: return@withSyncLock
                 if (current.rootDir.isDirectory && gitClient.isGitRepository(current.rootDir)) {
-                    cancelDebouncedSync(vault.id)
-                    results[vault.id] = runSyncLocked(vault = current, commitMessage = null)
+                    cancelForegroundTimer(vaultId)
+                    results[vaultId] = runSyncLocked(vault = current, commitMessage = null)
                 }
             }
         }
         return results
     }
 
+    suspend fun syncAll(): Map<String, SyncResult> =
+        syncVaults(vaultRegistry.getAllVaults().map { it.id })
+
     private suspend fun syncInternal(
         vaultId: String,
         commitMessage: String?,
-        cancelPendingDebounce: Boolean,
+        cancelPendingTimer: Boolean,
     ): SyncResult = withSyncLock(vaultId) {
-        if (cancelPendingDebounce) {
-            cancelDebouncedSync(vaultId)
+        if (cancelPendingTimer) {
+            cancelForegroundTimer(vaultId)
         }
         val vault = vaultRegistry.getVault(vaultId)
             ?: return@withSyncLock SyncResult.Error("Vault '$vaultId' is not registered")
@@ -412,12 +488,14 @@ class VaultSyncCoordinator internal constructor(
             activeSyncJobs[vaultId] = syncJob
         }
         var terminalStateSet = false
+        var syncedWorkTreeVersion: Long? = null
 
         fun finish(state: VaultSyncState, result: SyncResult): SyncResult {
             if (state is VaultSyncState.Synced) {
                 _lastSyncedAt.update { it + (vaultId to state.atEpochMillis) }
             }
             updateState(vaultId, state)
+            handlePostSyncDirtyState(vaultId, result, syncedWorkTreeVersion)
             terminalStateSet = true
             return result
         }
@@ -451,7 +529,7 @@ class VaultSyncCoordinator internal constructor(
                     )
                 }
             }
-            var syncedWorkTreeVersion = initialVersion
+            syncedWorkTreeVersion = initialVersion
             val pulledPaths = LinkedHashSet<VaultPath>()
             var lastNonFastForward: PushResult.RejectedNonFastForward? = null
             repeat(MAX_PUSH_ATTEMPTS) {
@@ -602,6 +680,135 @@ class VaultSyncCoordinator internal constructor(
         }
     }
 
+    private fun handlePostSyncDirtyState(
+        vaultId: String,
+        result: SyncResult,
+        syncedWorkTreeVersion: Long?,
+    ) {
+        when (result) {
+            SyncResult.UpToDate,
+            is SyncResult.Synced,
+                -> {
+                val latestVersion = lockManager.mutationVersion(vaultId)
+                if (syncedWorkTreeVersion != null && latestVersion == syncedWorkTreeVersion) {
+                    clearDirty(vaultId)
+                } else if (dirtySinceEpochMillis.containsKey(vaultId)) {
+                    dirtySinceEpochMillis[vaultId] = clock.millis()
+                    rearmAfterSync(vaultId, scheduleBackground = true)
+                }
+            }
+
+            is SyncResult.Error -> {
+                if (result.isRetryable && dirtySinceEpochMillis.containsKey(vaultId)) {
+                    dirtySinceEpochMillis[vaultId] = clock.millis()
+                    rearmAfterSync(vaultId, scheduleBackground = false)
+                }
+            }
+
+            is SyncResult.Conflicts -> {
+                cancelForegroundTimer(vaultId)
+            }
+        }
+    }
+
+    private fun rearmAfterSync(
+        vaultId: String,
+        scheduleBackground: Boolean,
+    ) {
+        if (!isInForeground.get() && !scheduleBackground) return
+        scope.launch(dispatchers.io) {
+            lifecycleMutex.withLock {
+                val settings = appPreferences.current()
+                if (isInForeground.get()) {
+                    armForegroundTimerLocked(vaultId, settings, replaceExisting = true)
+                } else if (scheduleBackground) {
+                    enqueueBackgroundSyncForDirtyVaultsLocked(settings)
+                }
+            }
+        }
+    }
+
+    private fun armForegroundTimerLocked(
+        vaultId: String,
+        settings: AppSettings,
+        replaceExisting: Boolean = false,
+    ) {
+        if (!isInForeground.get() ||
+            !settings.autoSyncEnabled ||
+            settings.sessionSyncIntervalMinutes <= AppSettings.SESSION_SYNC_DISABLED
+        ) {
+            cancelForegroundTimer(vaultId)
+            return
+        }
+        val dirtySince = dirtySinceEpochMillis[vaultId] ?: return
+        if (!replaceExisting && sessionTimerJobs[vaultId]?.isActive == true) {
+            return
+        }
+
+        val intervalMillis = settings.sessionSyncIntervalMinutes * 60_000L
+        val elapsedMillis = (clock.millis() - dirtySince).coerceAtLeast(0L)
+        val delayMillis = (intervalMillis - elapsedMillis).coerceAtLeast(0L)
+
+        val newJob = scope.launch(dispatchers.io, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
+            if (delayMillis > 0L) {
+                delay(delayMillis.milliseconds)
+            }
+            if (self != null) {
+                sessionTimerJobs.remove(vaultId, self)
+            }
+            val latest = appPreferences.current()
+            if (!isInForeground.get() ||
+                !latest.autoSyncEnabled ||
+                latest.sessionSyncIntervalMinutes <= AppSettings.SESSION_SYNC_DISABLED ||
+                !dirtySinceEpochMillis.containsKey(vaultId)
+            ) {
+                return@launch
+            }
+            syncInternal(vaultId = vaultId, commitMessage = null, cancelPendingTimer = false)
+        }
+        newJob.invokeOnCompletion {
+            sessionTimerJobs.remove(vaultId, newJob)
+        }
+        sessionTimerJobs.put(vaultId, newJob)?.cancel()
+        newJob.start()
+    }
+
+    private suspend fun enqueueBackgroundSyncForDirtyVaultsLocked(
+        settings: AppSettings? = null,
+    ) {
+        val effectiveSettings = settings ?: appPreferences.current()
+        if (!effectiveSettings.autoSyncEnabled) return
+        val dirtyIds = dirtySinceEpochMillis.keys.toList()
+        if (dirtyIds.isEmpty()) return
+
+        val vaults = vaultRegistry.getAllVaults().associateBy { it.id }
+        val validIds = ArrayList<String>(dirtyIds.size)
+        var requiresNetwork = false
+        for (id in dirtyIds) {
+            val vault = vaults[id] ?: continue
+            if (!vault.rootDir.isDirectory || !gitClient.isGitRepository(vault.rootDir)) continue
+            validIds.add(id)
+            if (!vault.remoteUrl.isNullOrBlank()) {
+                requiresNetwork = true
+            }
+        }
+        if (validIds.isEmpty() || isInForeground.get()) return
+
+        backgroundScheduler.enqueueSessionSync(
+            vaultIds = validIds,
+            delaySeconds = BACKGROUND_SYNC_DELAY_SECONDS,
+            syncOnMeteredNetwork = effectiveSettings.syncOnMeteredNetwork,
+            requiresNetwork = requiresNetwork,
+        )
+    }
+
+    private fun clearDirty(vaultId: String) {
+        dirtySinceEpochMillis.remove(vaultId)
+        _dirtyVaults.update { it - vaultId }
+        cancelForegroundTimer(vaultId)
+    }
+
     private fun failedState(
         vaultId: String,
         message: String,
@@ -624,8 +831,14 @@ class VaultSyncCoordinator internal constructor(
         data class Stop(val state: VaultSyncState, val result: SyncResult) : MergeStepOutcome
     }
 
-    private fun cancelDebouncedSync(vaultId: String) {
-        debounceJobs.remove(vaultId)?.cancel()
+    private fun cancelForegroundTimer(vaultId: String) {
+        sessionTimerJobs.remove(vaultId)?.cancel()
+    }
+
+    private fun cancelAllForegroundTimers() {
+        for (vaultId in sessionTimerJobs.keys.toList()) {
+            sessionTimerJobs.remove(vaultId)?.cancel()
+        }
     }
 
     private suspend fun collectChangedPaths(repoDir: File, basePaths: Set<VaultPath>): Set<VaultPath> {
@@ -664,8 +877,9 @@ class VaultSyncCoordinator internal constructor(
             mutex.withLock { block() }
         }
 
-    private companion object {
-        const val MAX_PUSH_ATTEMPTS = 2
-        val COMMIT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+    companion object {
+        private const val MAX_PUSH_ATTEMPTS = 2
+        internal const val BACKGROUND_SYNC_DELAY_SECONDS = 20L
+        private val COMMIT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
     }
 }

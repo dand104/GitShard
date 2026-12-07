@@ -505,6 +505,7 @@ fun FileTreeScreen(
             vault = activeVault,
             syncState = state.syncState,
             lastSyncedAtEpochMillis = state.lastSyncedAtEpochMillis,
+            hasPendingChanges = state.hasPendingChanges,
             onDismiss = { showSyncStatusSheet = false },
             onSyncNow = {
                 showSyncStatusSheet = false
@@ -1050,6 +1051,7 @@ private fun SyncStatusSheet(
     vault: VaultConfig,
     syncState: VaultSyncState,
     lastSyncedAtEpochMillis: Long?,
+    hasPendingChanges: Boolean,
     onDismiss: () -> Unit,
     onSyncNow: () -> Unit,
     onCommitWithMessage: () -> Unit,
@@ -1161,8 +1163,9 @@ private fun SyncStatusSheet(
 
                 else -> {
                     val summary = when (syncState) {
-                        VaultSyncState.Idle -> "Ready"
+                        VaultSyncState.Idle -> if (hasPendingChanges) "Unsynced session changes" else "Ready"
                         is VaultSyncState.Syncing -> "Syncing (${syncState.phase.name.lowercase()})…"
+                        is VaultSyncState.Synced if hasPendingChanges -> "Unsynced session changes"
                         is VaultSyncState.Synced -> when (val r = syncState.result) {
                             SyncResult.UpToDate -> "Up to date"
                             is SyncResult.Synced -> buildString {

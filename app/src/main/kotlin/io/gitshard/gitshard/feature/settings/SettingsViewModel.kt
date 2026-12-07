@@ -452,8 +452,8 @@ class SettingsViewModel internal constructor(
         viewModelScope.launch { appPreferences.setSyncIntervalMinutes(minutes) }
     }
 
-    fun setSyncDebounceMillis(millis: Long) {
-        viewModelScope.launch { appPreferences.setSyncDebounceMillis(millis) }
+    fun setSessionSyncIntervalMinutes(minutes: Int) {
+        viewModelScope.launch { appPreferences.setSessionSyncIntervalMinutes(minutes) }
     }
 
     fun setSyncOnMeteredNetwork(allowed: Boolean) {

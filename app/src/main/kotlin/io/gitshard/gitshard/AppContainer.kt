@@ -17,6 +17,7 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.data.sync.GitSyncWorkerFactory
 import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
+import io.gitshard.gitshard.data.sync.WorkManagerSyncScheduler
 import io.gitshard.gitshard.feature.conflicts.ConflictsViewModel
 import io.gitshard.gitshard.feature.editor.EditorViewModel
 import io.gitshard.gitshard.feature.files.FileTreeViewModel
@@ -74,6 +75,8 @@ class AppContainer(context: Context) {
 
     val gitClient: GitClient = JGitClient(dispatchers)
 
+    val backgroundSyncScheduler: WorkManagerSyncScheduler = WorkManagerSyncScheduler(appContext)
+
     val syncCoordinator: VaultSyncCoordinator = VaultSyncCoordinator(
         vaultRegistry = vaultRegistry,
         credentialsStore = credentialsStore,
@@ -82,13 +85,14 @@ class AppContainer(context: Context) {
         indexer = vaultIndexer,
         scope = appScope,
         lockManager = vaultLockManager,
+        backgroundScheduler = backgroundSyncScheduler,
         dispatchers = dispatchers,
     )
 
     val noteConfigStore: NoteConfigStore = NoteConfigStore(
         lockManager = vaultLockManager,
         dispatchers = dispatchers,
-        onVaultMutated = { vaultId -> syncCoordinator.scheduleDebouncedSync(vaultId) },
+        onVaultMutated = syncCoordinator::markVaultDirty,
     )
 
     val noteService: NoteService = NoteService(
@@ -97,7 +101,7 @@ class AppContainer(context: Context) {
         indexer = vaultIndexer,
         config = noteConfigStore,
         lockManager = vaultLockManager,
-        onVaultMutated = { vaultId -> syncCoordinator.scheduleDebouncedSync(vaultId) },
+        onVaultMutated = syncCoordinator::markVaultDirty,
     )
 
     val workerFactory: GitSyncWorkerFactory = GitSyncWorkerFactory(
@@ -131,7 +135,7 @@ class AppContainer(context: Context) {
         vaultId = vaultId,
         notePath = VaultPath.of(notePath),
         noteService = noteService,
-        externalChanges = syncCoordinator.externalChanges,
+        syncCoordinator = syncCoordinator,
         appPreferences = appPreferences,
         appScope = appScope,
         dispatchers = dispatchers,

@@ -38,13 +38,19 @@ class PrefsStoresTest {
         prefs.setThemeMode(ThemeMode.DARK)
         prefs.setEditorFontSizeSp(40)
         prefs.setSyncIntervalMinutes(3)
+        prefs.setSessionSyncIntervalMinutes(90)
         prefs.setDynamicColor(false)
 
         val current = prefs.current()
         assertEquals(ThemeMode.DARK, current.themeMode)
         assertEquals(28, current.editorFontSizeSp)
         assertEquals(15, current.syncIntervalMinutes)
+        assertEquals(60, current.sessionSyncIntervalMinutes)
         assertEquals(false, current.dynamicColor)
+
+        prefs.setSessionSyncIntervalMinutes(0)
+        val updated = prefs.current()
+        assertEquals(0, updated.sessionSyncIntervalMinutes)
     }
 
     @Test

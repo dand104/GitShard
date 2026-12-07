@@ -1,6 +1,9 @@
 package io.gitshard.gitshard
 
 import android.app.Application
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import io.gitshard.gitshard.data.sync.GitSyncScheduler
@@ -20,7 +23,22 @@ class GitShardApp : Application(), Configuration.Provider {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        observeProcessLifecycle()
         observePeriodicSyncSettings()
+    }
+
+    private fun observeProcessLifecycle() {
+        ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : DefaultLifecycleObserver {
+                override fun onStart(owner: LifecycleOwner) {
+                    container.syncCoordinator.onAppForeground()
+                }
+
+                override fun onStop(owner: LifecycleOwner) {
+                    container.syncCoordinator.onAppBackground()
+                }
+            },
+        )
     }
 
     private fun observePeriodicSyncSettings() {

@@ -458,7 +458,7 @@ fun SettingsScreen(
                 val settings = state.appSettings
                 SwitchRow(
                     title = "Auto-sync",
-                    subtitle = "Automatically commit and sync edits in the background",
+                    subtitle = "Sync session edits when leaving the app",
                     checked = settings.autoSyncEnabled,
                     onCheckedChange = viewModel::setAutoSyncEnabled,
                 )
@@ -468,6 +468,32 @@ fun SettingsScreen(
                     checked = settings.syncOnMeteredNetwork,
                     onCheckedChange = viewModel::setSyncOnMeteredNetwork,
                 )
+
+                Text(
+                    text = "Active session backup interval",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                val sessionOptions = listOf(0 to "Off", 5 to "5m", 10 to "10m", 15 to "15m")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                ) {
+                    sessionOptions.forEachIndexed { index, (minutes, label) ->
+                        ToggleButton(
+                            checked = settings.sessionSyncIntervalMinutes == minutes,
+                            onCheckedChange = { if (it) viewModel.setSessionSyncIntervalMinutes(minutes) },
+                            enabled = settings.autoSyncEnabled,
+                            shapes = when (index) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                sessionOptions.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(label)
+                        }
+                    }
+                }
 
                 Text(
                     text = "Background sync interval",
@@ -486,32 +512,6 @@ fun SettingsScreen(
                             shapes = when (index) {
                                 0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
                                 intervalOptions.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(label)
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Edit sync debounce",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-                val debounceOptions = listOf(2_000L to "2s", 5_000L to "5s", 10_000L to "10s", 30_000L to "30s")
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-                ) {
-                    debounceOptions.forEachIndexed { index, (millis, label) ->
-                        ToggleButton(
-                            checked = settings.syncDebounceMillis == millis,
-                            onCheckedChange = { if (it) viewModel.setSyncDebounceMillis(millis) },
-                            enabled = settings.autoSyncEnabled,
-                            shapes = when (index) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                debounceOptions.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
                                 else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
                             },
                             modifier = Modifier.weight(1f),

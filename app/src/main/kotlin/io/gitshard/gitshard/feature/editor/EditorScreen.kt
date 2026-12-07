@@ -99,6 +99,7 @@ fun EditorScreen(
         viewModel.events.collect { event ->
             when (event) {
                 EditorEvent.ReloadedFromSync -> snackbarHostState.showSnackbar("Updated from remote")
+                is EditorEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
                 EditorEvent.Close -> onBack()
             }
         }
@@ -171,8 +172,25 @@ fun EditorScreen(
                                 saveState = state.saveState,
                                 hasExternalConflict = state.externalChange != null,
                                 onRetry = viewModel::retrySave,
-                                modifier = Modifier.padding(end = 12.dp),
+                                modifier = Modifier.padding(end = 4.dp),
                             )
+                            if (state.isSyncing) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(end = 4.dp)
+                                        .size(40.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    LoadingIndicator(modifier = Modifier.size(22.dp))
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = viewModel::syncNow,
+                                    enabled = !state.isLoading && state.loadError == null && state.externalChange == null,
+                                ) {
+                                    Icon(GitShardIcons.Sync, contentDescription = "Sync now")
+                                }
+                            }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
                             containerColor = MaterialTheme.colorScheme.surface,

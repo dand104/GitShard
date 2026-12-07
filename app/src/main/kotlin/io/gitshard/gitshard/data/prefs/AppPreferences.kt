@@ -9,7 +9,6 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
-import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.CoroutineScope
@@ -32,7 +31,7 @@ data class AppSettings(
     val editorMonospace: Boolean = false,
     val autoSyncEnabled: Boolean = true,
     val syncIntervalMinutes: Int = DEFAULT_SYNC_INTERVAL_MINUTES,
-    val syncDebounceMillis: Long = DEFAULT_SYNC_DEBOUNCE_MILLIS,
+    val sessionSyncIntervalMinutes: Int = DEFAULT_SESSION_SYNC_INTERVAL_MINUTES,
     val syncOnMeteredNetwork: Boolean = true,
 ) {
     companion object {
@@ -41,8 +40,10 @@ data class AppSettings(
         const val DEFAULT_FONT_SIZE_SP = 16
         const val MIN_SYNC_INTERVAL_MINUTES = 15
         const val DEFAULT_SYNC_INTERVAL_MINUTES = 15
-        const val MIN_SYNC_DEBOUNCE_MILLIS = 1_000L
-        const val DEFAULT_SYNC_DEBOUNCE_MILLIS = 5_000L
+        const val SESSION_SYNC_DISABLED = 0
+        const val MIN_SESSION_SYNC_INTERVAL_MINUTES = 1
+        const val MAX_SESSION_SYNC_INTERVAL_MINUTES = 60
+        const val DEFAULT_SESSION_SYNC_INTERVAL_MINUTES = 10
     }
 }
 
@@ -65,8 +66,9 @@ class AppPreferences(
                 autoSyncEnabled = prefs[KEY_AUTO_SYNC_ENABLED] ?: true,
                 syncIntervalMinutes = (prefs[KEY_SYNC_INTERVAL_MINUTES] ?: AppSettings.DEFAULT_SYNC_INTERVAL_MINUTES)
                     .coerceAtLeast(AppSettings.MIN_SYNC_INTERVAL_MINUTES),
-                syncDebounceMillis = (prefs[KEY_SYNC_DEBOUNCE_MILLIS] ?: AppSettings.DEFAULT_SYNC_DEBOUNCE_MILLIS)
-                    .coerceAtLeast(AppSettings.MIN_SYNC_DEBOUNCE_MILLIS),
+                sessionSyncIntervalMinutes = clampSessionSyncInterval(
+                    prefs[KEY_SESSION_SYNC_INTERVAL_MINUTES] ?: AppSettings.DEFAULT_SESSION_SYNC_INTERVAL_MINUTES,
+                ),
                 syncOnMeteredNetwork = prefs[KEY_SYNC_ON_METERED] ?: true,
             )
         }
@@ -99,14 +101,23 @@ class AppPreferences(
         dataStore.edit { it[KEY_SYNC_INTERVAL_MINUTES] = clamped }
     }
 
-    suspend fun setSyncDebounceMillis(millis: Long) {
-        val clamped = millis.coerceAtLeast(AppSettings.MIN_SYNC_DEBOUNCE_MILLIS)
-        dataStore.edit { it[KEY_SYNC_DEBOUNCE_MILLIS] = clamped }
+    suspend fun setSessionSyncIntervalMinutes(minutes: Int) {
+        dataStore.edit { it[KEY_SESSION_SYNC_INTERVAL_MINUTES] = clampSessionSyncInterval(minutes) }
     }
 
     suspend fun setSyncOnMeteredNetwork(allowed: Boolean) {
         dataStore.edit { it[KEY_SYNC_ON_METERED] = allowed }
     }
+
+    private fun clampSessionSyncInterval(minutes: Int): Int =
+        if (minutes <= AppSettings.SESSION_SYNC_DISABLED) {
+            AppSettings.SESSION_SYNC_DISABLED
+        } else {
+            minutes.coerceIn(
+                AppSettings.MIN_SESSION_SYNC_INTERVAL_MINUTES,
+                AppSettings.MAX_SESSION_SYNC_INTERVAL_MINUTES,
+            )
+        }
 
     companion object {
         const val STORE_NAME = "app_preferences"
@@ -117,7 +128,7 @@ class AppPreferences(
         private val KEY_EDITOR_MONOSPACE = booleanPreferencesKey("editor_monospace")
         private val KEY_AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         private val KEY_SYNC_INTERVAL_MINUTES = intPreferencesKey("sync_interval_minutes")
-        private val KEY_SYNC_DEBOUNCE_MILLIS = longPreferencesKey("sync_debounce_millis")
+        private val KEY_SESSION_SYNC_INTERVAL_MINUTES = intPreferencesKey("session_sync_interval_minutes")
         private val KEY_SYNC_ON_METERED = booleanPreferencesKey("sync_on_metered_network")
 
         fun create(context: Context, scope: CoroutineScope): AppPreferences {

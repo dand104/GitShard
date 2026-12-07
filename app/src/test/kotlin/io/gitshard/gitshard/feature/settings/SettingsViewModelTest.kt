@@ -169,7 +169,7 @@ class SettingsViewModelTest {
         vm.setAutoSyncEnabled(false)
         vm.setSyncOnMeteredNetwork(false)
         vm.setSyncIntervalMinutes(60)
-        vm.setSyncDebounceMillis(10_000L)
+        vm.setSessionSyncIntervalMinutes(5)
         runCurrent()
 
         val settings = prefs.current()
@@ -180,7 +180,7 @@ class SettingsViewModelTest {
         assertFalse(settings.autoSyncEnabled)
         assertFalse(settings.syncOnMeteredNetwork)
         assertEquals(60, settings.syncIntervalMinutes)
-        assertEquals(10_000L, settings.syncDebounceMillis)
+        assertEquals(5, settings.sessionSyncIntervalMinutes)
 
         store.clear()
     }

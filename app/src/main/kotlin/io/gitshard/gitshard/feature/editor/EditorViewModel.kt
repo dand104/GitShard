@@ -13,12 +13,16 @@ import io.gitshard.gitshard.data.SaveNoteResult
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.prefs.AppSettings
 import io.gitshard.gitshard.data.sync.VaultExternalChange
+import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
+import io.gitshard.gitshard.data.sync.VaultSyncState
 import io.gitshard.gitshard.git.ConflictParser
+import io.gitshard.gitshard.git.SyncResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +63,7 @@ sealed interface ExternalFileChange {
 
 sealed interface EditorEvent {
     data object ReloadedFromSync : EditorEvent
+    data class ShowMessage(val message: String) : EditorEvent
     data object Close : EditorEvent
 }
 
@@ -68,6 +73,7 @@ data class EditorUiState(
     val isLoading: Boolean = true,
     val loadError: String? = null,
     val saveState: EditorSaveState = EditorSaveState.IDLE,
+    val isSyncing: Boolean = false,
     val externalChange: ExternalFileChange? = null,
     val fontSizeSp: Int = AppSettings.DEFAULT_FONT_SIZE_SP,
     val monospace: Boolean = false,
@@ -117,6 +123,8 @@ class EditorViewModel internal constructor(
     val notePath: VaultPath,
     private val gateway: EditorNoteGateway,
     private val externalChanges: Flow<VaultExternalChange> = emptyFlow(),
+    private val syncStateFlow: Flow<VaultSyncState> = emptyFlow(),
+    private val syncVaultAction: suspend () -> SyncResult = { SyncResult.UpToDate },
     private val appPreferences: AppPreferences,
     private val appScope: CoroutineScope,
     private val dispatchers: AppDispatchers = AppDispatchers(),
@@ -126,7 +134,7 @@ class EditorViewModel internal constructor(
         vaultId: String,
         notePath: VaultPath,
         noteService: NoteService,
-        externalChanges: Flow<VaultExternalChange>,
+        syncCoordinator: VaultSyncCoordinator,
         appPreferences: AppPreferences,
         appScope: CoroutineScope,
         dispatchers: AppDispatchers = AppDispatchers(),
@@ -134,7 +142,9 @@ class EditorViewModel internal constructor(
         vaultId = vaultId,
         notePath = notePath,
         gateway = NoteServiceGateway(noteService),
-        externalChanges = externalChanges,
+        externalChanges = syncCoordinator.externalChanges,
+        syncStateFlow = syncCoordinator.observeState(vaultId),
+        syncVaultAction = { syncCoordinator.sync(vaultId) },
         appPreferences = appPreferences,
         appScope = appScope,
         dispatchers = dispatchers,
@@ -166,9 +176,16 @@ class EditorViewModel internal constructor(
     @Volatile
     private var lastSavedContent = ""
 
+    @Volatile
+    private var isSyncRequestActive = false
+
+    @Volatile
+    private var isCoordinatorSyncing = false
+
     init {
         observePreferences()
         observeExternalChanges()
+        observeSyncState()
         loadNote()
     }
 
@@ -187,6 +204,43 @@ class EditorViewModel internal constructor(
         val snapshot = textFieldState.text.toString()
         viewModelScope.launch {
             persistSnapshot(candidate = snapshot, forceOverwrite = false)
+        }
+    }
+
+    fun syncNow() {
+        if (!isLoaded || isDiscarded || isSyncRequestActive || isCoordinatorSyncing) return
+        if (_uiState.value.externalChange != null) {
+            _events.tryEmit(EditorEvent.ShowMessage("Resolve external change before syncing"))
+            return
+        }
+        isSyncRequestActive = true
+        val snapshot = textFieldState.text.toString()
+        viewModelScope.launch {
+            try {
+                if (snapshot != lastSavedContent || _uiState.value.saveState == EditorSaveState.ERROR) {
+                    persistSnapshot(candidate = snapshot, forceOverwrite = false)
+                }
+                val current = _uiState.value
+                if (current.externalChange != null || current.saveState == EditorSaveState.ERROR) {
+                    return@launch
+                }
+                _uiState.update { it.copy(isSyncing = true) }
+                val result = appScope.async { syncVaultAction() }.await()
+                when (result) {
+                    SyncResult.UpToDate -> _events.tryEmit(EditorEvent.ShowMessage("Already up to date"))
+                    is SyncResult.Synced -> {
+                        val label = if (result.pushed) "Synced" else "Committed locally"
+                        _events.tryEmit(EditorEvent.ShowMessage(label))
+                    }
+                    is SyncResult.Conflicts -> {
+                        _events.tryEmit(EditorEvent.ShowMessage("Sync conflicts in ${result.paths.size} file(s)"))
+                    }
+                    is SyncResult.Error -> _events.tryEmit(EditorEvent.ShowMessage(result.message))
+                }
+            } finally {
+                isSyncRequestActive = false
+                _uiState.update { it.copy(isSyncing = isCoordinatorSyncing) }
+            }
         }
     }
 
@@ -247,6 +301,15 @@ class EditorViewModel internal constructor(
                     if (!loadedSignal.await()) return@collect
                     handleExternalChange()
                 }
+        }
+    }
+
+    private fun observeSyncState() {
+        viewModelScope.launch {
+            syncStateFlow.collect { syncState ->
+                isCoordinatorSyncing = syncState is VaultSyncState.Syncing
+                _uiState.update { it.copy(isSyncing = isCoordinatorSyncing || isSyncRequestActive) }
+            }
         }
     }
 

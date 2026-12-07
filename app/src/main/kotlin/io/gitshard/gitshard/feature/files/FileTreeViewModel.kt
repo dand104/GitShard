@@ -71,6 +71,7 @@ data class FileTreeUiState(
     val isIndexing: Boolean = false,
     val syncState: VaultSyncState = VaultSyncState.Idle,
     val lastSyncedAtEpochMillis: Long? = null,
+    val hasPendingChanges: Boolean = false,
 )
 
 sealed interface FileTreeEvent {
@@ -129,6 +130,12 @@ class FileTreeViewModel internal constructor(
         val notes: List<NoteEntity>,
         val attachments: List<AttachmentRow>,
         val totalNoteCount: Int,
+    )
+
+    private data class SyncOverview(
+        val state: VaultSyncState = VaultSyncState.Idle,
+        val lastSyncedAtEpochMillis: Long? = null,
+        val hasPendingChanges: Boolean = false,
     )
 
     private val currentFolder = MutableStateFlow("")
@@ -233,12 +240,15 @@ class FileTreeViewModel internal constructor(
 
     private val syncOverviewFlow = activeVaultByIdFlow.flatMapLatest { vault ->
         if (vault == null) {
-            flowOf(VaultSyncState.Idle to null)
+            flowOf(SyncOverview())
         } else {
             combine(
                 syncCoordinator.observeState(vault.id),
                 syncCoordinator.observeLastSyncedAt(vault.id),
-            ) { state, lastSyncedAt -> state to lastSyncedAt }
+                syncCoordinator.observeHasPendingChanges(vault.id),
+            ) { state, lastSyncedAt, hasPendingChanges ->
+                SyncOverview(state, lastSyncedAt, hasPendingChanges)
+            }
         }
     }
 
@@ -247,7 +257,7 @@ class FileTreeViewModel internal constructor(
         listingFlow,
         isIndexing,
         syncOverviewFlow,
-    ) { registry, snapshot, indexing, (syncState, lastSyncedAt) ->
+    ) { registry, snapshot, indexing, syncOverview ->
         val activeVaultId = registry.activeVault?.id
         val isListingPending = activeVaultId != null && snapshot.vaultId != activeVaultId
         val matched = snapshot.takeIf { !isListingPending }
@@ -261,8 +271,9 @@ class FileTreeViewModel internal constructor(
             attachments = matched?.attachments.orEmpty(),
             totalNoteCount = matched?.totalNoteCount ?: 0,
             isIndexing = indexing || isListingPending,
-            syncState = syncState,
-            lastSyncedAtEpochMillis = lastSyncedAt,
+            syncState = syncOverview.state,
+            lastSyncedAtEpochMillis = syncOverview.lastSyncedAtEpochMillis,
+            hasPendingChanges = syncOverview.hasPendingChanges,
         )
     }.stateIn(
         scope = viewModelScope,
