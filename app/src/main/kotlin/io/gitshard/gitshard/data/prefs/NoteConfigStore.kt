@@ -4,11 +4,13 @@ import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.AtomicFileWriter
 import io.gitshard.gitshard.core.VaultLockManager
 import io.gitshard.gitshard.core.VaultMutationKind
+import io.gitshard.gitshard.core.VaultPath
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -126,6 +128,58 @@ class NoteConfigStore(
         }
     }
 
+    suspend fun readBookmarkedPaths(vaultRoot: File): Set<String> =
+        readConfig(vaultRoot, BOOKMARKS_JSON, ::parseBookmarkedPaths)
+
+    suspend fun updateBookmarkedPaths(
+        vaultId: String,
+        vaultRoot: File,
+        transform: (Set<String>) -> Set<String>,
+    ) {
+        val mutated = lockManager.withWorkTreeLock(vaultId) {
+            updateBookmarkedPathsLocked(vaultId, vaultRoot, transform)
+        }
+        if (mutated) {
+            onVaultMutated(vaultId)
+        }
+    }
+
+    internal suspend fun updateBookmarkedPathsLocked(
+        vaultId: String,
+        vaultRoot: File,
+        transform: (Set<String>) -> Set<String>,
+    ): Boolean = withContext(dispatchers.io) {
+        val file = configFile(vaultRoot, BOOKMARKS_JSON)
+        val mutex = fileLocks.computeIfAbsent(file.canonicalPath) { Mutex() }
+        mutex.withLock {
+            val existing = readObjectStrict(file)
+            val before = parseBookmarkedPaths(existing)
+            val after = transform(before).mapNotNullTo(LinkedHashSet()) { VaultPath.ofOrNull(it)?.value }
+            if (after == before) return@withLock false
+
+            val existingItems = (existing["items"] as? JsonArray).orEmpty()
+            val retained = ArrayList<JsonElement>(existingItems.size + after.size)
+            val keptPaths = HashSet<String>()
+            for (element in existingItems) {
+                val obj = element as? JsonObject
+                val filePath = obj?.plainFileBookmarkPath()
+                if (filePath == null) {
+                    retained.add(element)
+                } else if (filePath in after && keptPaths.add(filePath)) {
+                    retained.add(element)
+                }
+            }
+            for (path in after) {
+                if (keptPaths.add(path)) {
+                    retained.add(JsonObject(mapOf("type" to JsonPrimitive("file"), "path" to JsonPrimitive(path))))
+                }
+            }
+            writeMergedObject(file, existing, mapOf("items" to JsonArray(retained)))
+            lockManager.markMutated(vaultId, VaultMutationKind.CONFIG)
+            true
+        }
+    }
+
     private suspend fun <T> readConfig(
         vaultRoot: File,
         fileName: String,
@@ -188,6 +242,22 @@ class NoteConfigStore(
             ?: TemplatesConfig.DEFAULT_TIME_FORMAT,
     )
 
+    private fun parseBookmarkedPaths(obj: JsonObject): Set<String> {
+        val items = obj["items"] as? JsonArray ?: return emptySet()
+        val result = LinkedHashSet<String>()
+        for (element in items) {
+            val path = (element as? JsonObject)?.plainFileBookmarkPath() ?: continue
+            result.add(path)
+        }
+        return result
+    }
+
+    private fun JsonObject.plainFileBookmarkPath(): String? {
+        if (stringOrNull("type") != "file") return null
+        if (!stringOrNull("subpath").isNullOrEmpty()) return null
+        return stringOrNull("path")?.let { VaultPath.ofOrNull(it)?.value }
+    }
+
     private fun configFile(vaultRoot: File, fileName: String): File {
         require('/' !in fileName && '\\' !in fileName && fileName != ".." && fileName.isNotBlank()) {
             "Invalid .obsidian config file name: '$fileName'"
@@ -236,6 +306,7 @@ class NoteConfigStore(
         const val APP_JSON = "app.json"
         const val DAILY_NOTES_JSON = "daily-notes.json"
         const val TEMPLATES_JSON = "templates.json"
+        const val BOOKMARKS_JSON = "bookmarks.json"
 
         private val EMPTY_OBJECT = JsonObject(emptyMap())
 

@@ -70,6 +70,7 @@ sealed interface EditorEvent {
 data class EditorUiState(
     val vaultId: String,
     val notePath: VaultPath,
+    val isNewNote: Boolean = false,
     val isLoading: Boolean = true,
     val loadError: String? = null,
     val saveState: EditorSaveState = EditorSaveState.IDLE,
@@ -95,6 +96,8 @@ internal interface EditorNoteGateway {
         expectedBaseContent: String?,
     ): SaveNoteResult
     suspend fun saveConflictCopy(vaultId: String, originalPath: VaultPath, content: String): VaultPath
+    suspend fun renameNoteByTitle(vaultId: String, from: VaultPath, newTitle: String): VaultPath
+    suspend fun deleteNote(vaultId: String, path: VaultPath): Boolean
 }
 
 private class NoteServiceGateway(
@@ -115,6 +118,12 @@ private class NoteServiceGateway(
 
     override suspend fun saveConflictCopy(vaultId: String, originalPath: VaultPath, content: String): VaultPath =
         noteService.saveConflictCopy(vaultId, originalPath, content)
+
+    override suspend fun renameNoteByTitle(vaultId: String, from: VaultPath, newTitle: String): VaultPath =
+        noteService.renameNoteByTitle(vaultId, from, newTitle)
+
+    override suspend fun deleteNote(vaultId: String, path: VaultPath): Boolean =
+        noteService.deleteNote(vaultId, path)
 }
 
 @OptIn(FlowPreview::class)
@@ -128,11 +137,13 @@ class EditorViewModel internal constructor(
     private val appPreferences: AppPreferences,
     private val appScope: CoroutineScope,
     private val dispatchers: AppDispatchers = AppDispatchers(),
+    private val isNewNote: Boolean = false,
 ) : ViewModel() {
 
     constructor(
         vaultId: String,
         notePath: VaultPath,
+        isNewNote: Boolean = false,
         noteService: NoteService,
         syncCoordinator: VaultSyncCoordinator,
         appPreferences: AppPreferences,
@@ -148,11 +159,17 @@ class EditorViewModel internal constructor(
         appPreferences = appPreferences,
         appScope = appScope,
         dispatchers = dispatchers,
+        isNewNote = isNewNote,
     )
 
+    val titleFieldState = TextFieldState(
+        initialText = if (isNewNote) "" else notePath.nameWithoutExtension,
+    )
     val textFieldState = TextFieldState()
 
-    private val _uiState = MutableStateFlow(EditorUiState(vaultId = vaultId, notePath = notePath))
+    private val _uiState = MutableStateFlow(
+        EditorUiState(vaultId = vaultId, notePath = notePath, isNewNote = isNewNote),
+    )
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     private val _events = MutableSharedFlow<EditorEvent>(extraBufferCapacity = 4)
@@ -160,6 +177,12 @@ class EditorViewModel internal constructor(
 
     private val saveMutex = Mutex()
     private val loadedSignal = CompletableDeferred<Boolean>()
+
+    @Volatile
+    private var currentPath: VaultPath = notePath
+
+    @Volatile
+    private var hasRenamed = false
 
     @Volatile
     private var isLoaded = false
@@ -172,6 +195,9 @@ class EditorViewModel internal constructor(
 
     @Volatile
     private var clearedSnapshot: String? = null
+
+    @Volatile
+    private var clearedTitleSnapshot: String? = null
 
     @Volatile
     private var lastSavedContent = ""
@@ -189,13 +215,31 @@ class EditorViewModel internal constructor(
         loadNote()
     }
 
+    fun commitTitleRename() {
+        if (!isLoaded || isDiscarded || _uiState.value.externalChange != null) return
+        val desiredTitle = titleFieldState.text.toString()
+        viewModelScope.launch {
+            saveMutex.withLock {
+                applyTitleRenameLocked(desiredTitle)
+            }
+        }
+    }
+
     fun flushSave() {
         if (!isLoaded || isDiscarded) return
         if (!isCleared && _uiState.value.externalChange != null) return
         val snapshot = textFieldState.text.toString()
-        if (snapshot == lastSavedContent) return
+        val titleSnapshot = titleFieldState.text.toString()
+        val needsBodySave = snapshot != lastSavedContent
+        val needsRename = shouldRenameFor(titleSnapshot)
+        if (!needsBodySave && !needsRename) return
         appScope.launch {
-            persistSnapshot(candidate = snapshot, forceOverwrite = false)
+            if (needsBodySave) {
+                persistSnapshot(candidate = snapshot, forceOverwrite = false)
+            }
+            if (needsRename && _uiState.value.externalChange == null) {
+                saveMutex.withLock { applyTitleRenameLocked(titleSnapshot) }
+            }
         }
     }
 
@@ -215,12 +259,16 @@ class EditorViewModel internal constructor(
         }
         isSyncRequestActive = true
         val snapshot = textFieldState.text.toString()
+        val titleSnapshot = titleFieldState.text.toString()
         viewModelScope.launch {
             try {
                 if (snapshot != lastSavedContent || _uiState.value.saveState == EditorSaveState.ERROR) {
                     persistSnapshot(candidate = snapshot, forceOverwrite = false)
                 }
                 val current = _uiState.value
+                if (current.externalChange == null && current.saveState != EditorSaveState.ERROR && shouldRenameFor(titleSnapshot)) {
+                    saveMutex.withLock { applyTitleRenameLocked(titleSnapshot) }
+                }
                 if (current.externalChange != null || current.saveState == EditorSaveState.ERROR) {
                     return@launch
                 }
@@ -249,7 +297,7 @@ class EditorViewModel internal constructor(
         viewModelScope.launch {
             saveMutex.withLock {
                 val diskContent = try {
-                    gateway.readNoteOrNull(vaultId, notePath)
+                    gateway.readNoteOrNull(vaultId, currentPath)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -295,7 +343,7 @@ class EditorViewModel internal constructor(
     private fun observeExternalChanges() {
         viewModelScope.launch {
             externalChanges
-                .filter { it.vaultId == vaultId && notePath in it.paths }
+                .filter { it.vaultId == vaultId && currentPath in it.paths }
                 .conflate()
                 .collect {
                     if (!loadedSignal.await()) return@collect
@@ -316,7 +364,7 @@ class EditorViewModel internal constructor(
     private fun loadNote() {
         viewModelScope.launch {
             try {
-                val content = gateway.readNote(vaultId, notePath)
+                val content = gateway.readNote(vaultId, currentPath)
                 lastSavedContent = content
                 textFieldState.setTextAndPlaceCursorAtEnd(content)
                 textFieldState.undoState.clearHistory()
@@ -375,7 +423,7 @@ class EditorViewModel internal constructor(
             if (!isLoaded || isDiscarded) return@withLock
 
             val diskContent = try {
-                gateway.readNoteOrNull(vaultId, notePath)
+                gateway.readNoteOrNull(vaultId, currentPath)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -482,7 +530,7 @@ class EditorViewModel internal constructor(
                 _uiState.update { it.copy(saveState = EditorSaveState.SAVING) }
 
                 try {
-                    when (val result = gateway.saveNoteGuarded(vaultId, notePath, textToSave, expectedBase)) {
+                    when (val result = gateway.saveNoteGuarded(vaultId, currentPath, textToSave, expectedBase)) {
                         is SaveNoteResult.Saved -> {
                             lastSavedContent = textToSave
                             val stillDirty = if (isCleared) {
@@ -531,7 +579,7 @@ class EditorViewModel internal constructor(
         if (isDiscarded) return
         if (isCleared) {
             val finalText = clearedSnapshot ?: textToSave
-            if (runCatching { gateway.saveConflictCopy(vaultId, notePath, finalText) }.isSuccess) {
+            if (runCatching { gateway.saveConflictCopy(vaultId, currentPath, finalText) }.isSuccess) {
                 lastSavedContent = finalText
             }
             return
@@ -544,14 +592,72 @@ class EditorViewModel internal constructor(
         }
     }
 
+    private fun shouldRenameFor(rawTitle: String): Boolean {
+        val trimmed = rawTitle.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed != currentPath.nameWithoutExtension
+    }
+
+    private suspend fun applyTitleRenameLocked(rawTitle: String) {
+        if (!isLoaded || isDiscarded || _uiState.value.externalChange != null) return
+        val trimmed = rawTitle.trim()
+        if (trimmed.isEmpty()) {
+            if ((!isNewNote || hasRenamed) && !isCleared) {
+                syncTitleFieldOnMain(currentPath.nameWithoutExtension)
+            }
+            return
+        }
+        if (trimmed == currentPath.nameWithoutExtension) return
+
+        try {
+            val renamed = gateway.renameNoteByTitle(vaultId, currentPath, trimmed)
+            currentPath = renamed
+            hasRenamed = true
+            _uiState.update { it.copy(notePath = renamed, isNewNote = false) }
+            if (!isCleared && renamed.nameWithoutExtension != rawTitle) {
+                syncTitleFieldOnMain(renamed.nameWithoutExtension)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isCleared) {
+                syncTitleFieldOnMain(if (isNewNote && !hasRenamed) "" else currentPath.nameWithoutExtension)
+                _events.tryEmit(EditorEvent.ShowMessage(e.message ?: "Failed to rename note"))
+            }
+        }
+    }
+
+    private suspend fun syncTitleFieldOnMain(text: String) = withContext(dispatchers.main) {
+        if (titleFieldState.text.toString() != text) {
+            titleFieldState.setTextAndPlaceCursorAtEnd(text)
+        }
+    }
+
     override fun onCleared() {
         isCleared = true
         if (!isLoaded || isDiscarded) return
         val snapshot = textFieldState.text.toString()
+        val titleSnapshot = titleFieldState.text.toString()
         clearedSnapshot = snapshot
-        if (snapshot == lastSavedContent) return
+        clearedTitleSnapshot = titleSnapshot
+
+        if (isNewNote && !hasRenamed && titleSnapshot.isBlank() && snapshot.isEmpty() && lastSavedContent.isEmpty()) {
+            appScope.launch {
+                saveMutex.withLock {
+                    runCatching { gateway.deleteNote(vaultId, currentPath) }
+                }
+            }
+            return
+        }
+
         appScope.launch {
-            persistSnapshot(candidate = snapshot, forceOverwrite = false)
+            if (snapshot != lastSavedContent) {
+                persistSnapshot(candidate = snapshot, forceOverwrite = false)
+            }
+            val finalTitle = clearedTitleSnapshot ?: titleSnapshot
+            if (shouldRenameFor(finalTitle) && _uiState.value.externalChange == null) {
+                saveMutex.withLock { applyTitleRenameLocked(finalTitle) }
+            }
         }
     }
 

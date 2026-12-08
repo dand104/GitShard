@@ -391,6 +391,47 @@ class EditorViewModelTest {
         eventJob.cancel()
     }
 
+    @Test
+    fun `renames note inline from title field and deletes untouched empty draft on close`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+
+        val renamedGateway = FakeNoteGateway(diskContent = "")
+        val renamedVm = EditorViewModel(
+            vaultId = "v1",
+            notePath = VaultPath.of("Inbox/Untitled.md"),
+            gateway = renamedGateway,
+            appPreferences = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences())),
+            appScope = backgroundScope,
+            dispatchers = dispatchers,
+            isNewNote = true,
+        )
+        runCurrent()
+        assertEquals("", renamedVm.titleFieldState.text.toString())
+
+        renamedVm.titleFieldState.edit { append("Roadmap") }
+        renamedVm.commitTitleRename()
+        runCurrent()
+        assertEquals(VaultPath.of("Inbox/Roadmap.md"), renamedVm.uiState.value.notePath)
+
+        val emptyDraftGateway = FakeNoteGateway(diskContent = "")
+        val emptyDraftVm = EditorViewModel(
+            vaultId = "v1",
+            notePath = VaultPath.of("Untitled.md"),
+            gateway = emptyDraftGateway,
+            appPreferences = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences())),
+            appScope = backgroundScope,
+            dispatchers = dispatchers,
+            isNewNote = true,
+        )
+        val store = ViewModelStore().apply { put("draft", emptyDraftVm) }
+        runCurrent()
+        store.clear()
+        runCurrent()
+        assertEquals(listOf(VaultPath.of("Untitled.md")), emptyDraftGateway.deleted)
+    }
+
     private class FakeNoteGateway(
         var diskContent: String? = null,
         private val readError: Throwable? = null,
@@ -400,6 +441,7 @@ class EditorViewModelTest {
     ) : EditorNoteGateway {
         val saved = ArrayList<String>()
         val conflictCopies = ArrayList<String>()
+        val deleted = ArrayList<VaultPath>()
 
         override suspend fun readNote(vaultId: String, path: VaultPath): String {
             readError?.let { throw it }
@@ -441,6 +483,17 @@ class EditorViewModelTest {
         ): VaultPath {
             conflictCopies.add(content)
             return VaultPath.of("${originalPath.nameWithoutExtension} (conflict).md")
+        }
+
+        override suspend fun renameNoteByTitle(vaultId: String, from: VaultPath, newTitle: String): VaultPath {
+            val cleaned = newTitle.trim()
+            return from.parent?.resolve("$cleaned.md") ?: VaultPath.of("$cleaned.md")
+        }
+
+        override suspend fun deleteNote(vaultId: String, path: VaultPath): Boolean {
+            deleted.add(path)
+            diskContent = null
+            return true
         }
     }
 }

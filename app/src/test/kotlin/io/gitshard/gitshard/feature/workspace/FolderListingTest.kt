@@ -1,4 +1,4 @@
-package io.gitshard.gitshard.feature.files
+package io.gitshard.gitshard.feature.workspace
 
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.VaultFileEntry
@@ -11,9 +11,10 @@ import org.junit.Test
 class FolderListingTest {
 
     @Test
-    fun `groups nested folders merges empty disk folders avoids prefix collisions and sorts deterministically`() {
+    fun `groups nested folders merges empty disk folders avoids prefix collisions and sorts Archive last at root`() {
         val counts = listOf(
             FolderNoteCount("", 3),
+            FolderNoteCount("Archive", 2),
             FolderNoteCount("Daily", 1),
             FolderNoteCount("Projects", 1),
             FolderNoteCount("Projects/Backend", 1),
@@ -23,7 +24,7 @@ class FolderListingTest {
 
         val root = buildFolderRows(
             folderCounts = counts,
-            diskFolderPaths = listOf("EmptyFolder", "Projects"),
+            diskFolderPaths = listOf("Archive", "EmptyFolder", "Projects"),
             currentFolder = "",
         )
         assertEquals(
@@ -33,6 +34,7 @@ class FolderListingTest {
                 FolderRow(name = "EmptyFolder", fullPath = "EmptyFolder", noteCount = 0),
                 FolderRow(name = "Projects", fullPath = "Projects", noteCount = 2),
                 FolderRow(name = "ProjectsArchive", fullPath = "ProjectsArchive", noteCount = 1),
+                FolderRow(name = "Archive", fullPath = "Archive", noteCount = 2, isArchive = true),
             ),
             root,
         )
@@ -55,6 +57,16 @@ class FolderListingTest {
 
         val missing = buildFolderRows(counts, emptyList(), currentFolder = "DoesNotExist")
         assertTrue(missing.isEmpty())
+
+        val withEmptyArchive = buildFolderRows(
+            folderCounts = listOf(FolderNoteCount("", 1)),
+            diskFolderPaths = listOf("Archive", "EmptyFolder"),
+            currentFolder = "",
+        )
+        assertEquals(
+            listOf(FolderRow(name = "EmptyFolder", fullPath = "EmptyFolder", noteCount = 0)),
+            withEmptyArchive,
+        )
     }
 
     @Test

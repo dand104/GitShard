@@ -20,10 +20,10 @@ import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
 import io.gitshard.gitshard.data.sync.WorkManagerSyncScheduler
 import io.gitshard.gitshard.feature.conflicts.ConflictsViewModel
 import io.gitshard.gitshard.feature.editor.EditorViewModel
-import io.gitshard.gitshard.feature.files.FileTreeViewModel
 import io.gitshard.gitshard.feature.history.GitHistoryViewModel
 import io.gitshard.gitshard.feature.onboarding.VaultSetupViewModel
 import io.gitshard.gitshard.feature.settings.SettingsViewModel
+import io.gitshard.gitshard.feature.workspace.WorkspaceViewModel
 import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.jgit.JGitClient
 import kotlinx.coroutines.CoroutineScope
@@ -119,9 +119,11 @@ class AppContainer(context: Context) {
         dispatchers = dispatchers,
     )
 
-    fun fileTreeViewModel(): FileTreeViewModel = FileTreeViewModel(
+    fun workspaceViewModel(): WorkspaceViewModel = WorkspaceViewModel(
         vaultRegistry = vaultRegistry,
         noteDao = database.noteDao(),
+        taskDao = database.taskDao(),
+        graphDao = database.graphDao(),
         storage = vaultStorage,
         noteConfigStore = noteConfigStore,
         lockManager = vaultLockManager,
@@ -131,9 +133,10 @@ class AppContainer(context: Context) {
         dispatchers = dispatchers,
     )
 
-    fun editorViewModel(vaultId: String, notePath: String): EditorViewModel = EditorViewModel(
+    fun editorViewModel(vaultId: String, notePath: String, isNewNote: Boolean = false): EditorViewModel = EditorViewModel(
         vaultId = vaultId,
         notePath = VaultPath.of(notePath),
+        isNewNote = isNewNote,
         noteService = noteService,
         syncCoordinator = syncCoordinator,
         appPreferences = appPreferences,

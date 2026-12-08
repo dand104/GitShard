@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,7 +33,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalFloatingToolbar
@@ -51,6 +54,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,20 +63,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import io.gitshard.gitshard.ui.components.GitShardIcons
-import io.gitshard.gitshard.ui.components.LocalSharedTransitionScope
 
 @Composable
 fun EditorScreen(
@@ -82,17 +91,33 @@ fun EditorScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showCompareDialog by rememberSaveable { mutableStateOf(false) }
+    val editorScrollState = rememberScrollState()
+    val titleFocusRequester = remember { FocusRequester() }
+    val bodyFocusRequester = remember { FocusRequester() }
+    var titleWasFocused by remember { mutableStateOf(false) }
+    val showTopBarTitle by remember { derivedStateOf { editorScrollState.value > 72 } }
 
-    val sharedScope = LocalSharedTransitionScope.current
-    val animatedScope = LocalNavAnimatedContentScope.current
-    val boundsSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Rect>()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val navigateBack = {
+        titleWasFocused = false
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        viewModel.flushSave()
+        onBack()
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         viewModel.flushSave()
     }
 
     DisposableEffect(viewModel) {
-        onDispose { viewModel.flushSave() }
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            viewModel.flushSave()
+        }
     }
 
     LaunchedEffect(viewModel) {
@@ -112,20 +137,13 @@ fun EditorScreen(
         }
     }
 
-    with(sharedScope) {
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier
-                .fillMaxSize()
-                .sharedBounds(
-                    sharedContentState = rememberSharedContentState(
-                        key = "note:${state.vaultId}:${state.notePath.value}",
-                    ),
-                    animatedVisibilityScope = animatedScope,
-                    boundsTransform = { _, _ -> boundsSpec },
-                ),
-        ) {
-            Scaffold(
+    LaunchedEffect(state.isLoading, state.isNewNote, state.loadError) {
+        if (!state.isLoading && state.isNewNote && state.loadError == null) {
+            titleFocusRequester.requestFocus()
+        }
+    }
+
+    Scaffold(
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
                 snackbarHost = {
@@ -139,23 +157,20 @@ fun EditorScreen(
                 topBar = {
                     TopAppBar(
                         navigationIcon = {
-                            IconButton(
-                                onClick = {
-                                    viewModel.flushSave()
-                                    onBack()
-                                },
-                            ) {
+                            IconButton(onClick = navigateBack) {
                                 Icon(GitShardIcons.ArrowBack, contentDescription = "Back")
                             }
                         },
                         title = {
                             Column {
-                                Text(
-                                    text = state.displayTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (showTopBarTitle) {
+                                    Text(
+                                        text = state.displayTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 if (state.folderSubtitle.isNotEmpty()) {
                                     Text(
                                         text = state.folderSubtitle,
@@ -243,6 +258,9 @@ fun EditorScreen(
                                 }
 
                                 val fontSize = state.fontSizeSp.sp
+                                val titleStyle = MaterialTheme.typography.headlineSmall.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
                                 val textStyle = TextStyle(
                                     color = MaterialTheme.colorScheme.onSurface,
                                     fontSize = fontSize,
@@ -250,38 +268,86 @@ fun EditorScreen(
                                     fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
                                 )
 
-                                BasicTextField(
-                                    state = viewModel.textFieldState,
-                                    textStyle = textStyle,
-                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                    lineLimits = TextFieldLineLimits.MultiLine(),
-                                    scrollState = rememberScrollState(),
-                                    decorator = { innerTextField ->
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .padding(
-                                                    start = 20.dp,
-                                                    end = 20.dp,
-                                                    top = 8.dp,
-                                                    bottom = 88.dp,
-                                                ),
-                                        ) {
-                                            if (viewModel.textFieldState.text.isEmpty()) {
-                                                Text(
-                                                    text = "Start writing…",
-                                                    style = textStyle.copy(
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                    ),
-                                                )
-                                            }
-                                            innerTextField()
-                                        }
-                                    },
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .weight(1f),
-                                )
+                                        .weight(1f)
+                                        .verticalScroll(editorScrollState)
+                                        .padding(
+                                            start = 20.dp,
+                                            end = 20.dp,
+                                            top = 4.dp,
+                                            bottom = 96.dp,
+                                        ),
+                                ) {
+                                    BasicTextField(
+                                        state = viewModel.titleFieldState,
+                                        textStyle = titleStyle,
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        lineLimits = TextFieldLineLimits.SingleLine,
+                                        keyboardOptions = KeyboardOptions(
+                                            capitalization = KeyboardCapitalization.Sentences,
+                                            imeAction = ImeAction.Next,
+                                        ),
+                                        onKeyboardAction = {
+                                            viewModel.commitTitleRename()
+                                            bodyFocusRequester.requestFocus()
+                                        },
+                                        decorator = { innerTextField ->
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                if (viewModel.titleFieldState.text.isEmpty()) {
+                                                    Text(
+                                                        text = "Title",
+                                                        style = titleStyle.copy(
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                        ),
+                                                    )
+                                                }
+                                                innerTextField()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(titleFocusRequester)
+                                            .onFocusChanged { focusState ->
+                                                if (focusState.isFocused) {
+                                                    titleWasFocused = true
+                                                } else if (titleWasFocused) {
+                                                    titleWasFocused = false
+                                                    viewModel.commitTitleRename()
+                                                }
+                                            },
+                                    )
+
+                                    Spacer(modifier = Modifier.height(14.dp))
+
+                                    BasicTextField(
+                                        state = viewModel.textFieldState,
+                                        textStyle = textStyle,
+                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                        lineLimits = TextFieldLineLimits.MultiLine(),
+                                        decorator = { innerTextField ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .defaultMinSize(minHeight = 360.dp),
+                                            ) {
+                                                if (viewModel.textFieldState.text.isEmpty()) {
+                                                    Text(
+                                                        text = "Start writing…",
+                                                        style = textStyle.copy(
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                        ),
+                                                    )
+                                                }
+                                                innerTextField()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(bodyFocusRequester),
+                                    )
+                                }
                             }
 
                             val undoState = viewModel.textFieldState.undoState
@@ -290,7 +356,7 @@ fun EditorScreen(
                                 colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
                             ) {
                                 Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
                                     IconButton(
@@ -346,8 +412,6 @@ fun EditorScreen(
                     }
                 }
             }
-        }
-    }
 
     if (showCompareDialog && modifiedConflict != null) {
         ExternalConflictCompareDialog(
@@ -530,7 +594,7 @@ private fun VersionPreviewLine(
     index: Int,
     totalLines: Int,
     style: TextStyle,
-    containerColor: androidx.compose.ui.graphics.Color,
+    containerColor: Color,
 ) {
     val shape = when {
         totalLines == 1 -> RoundedCornerShape(12.dp)

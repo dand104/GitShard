@@ -155,6 +155,36 @@ class NoteServiceTest {
         assertFalse(invalidTokenResult.path.value.contains("{{"))
     }
 
+    @Test
+    fun `archives restores favorites and creates folders preserving relative paths`() = runTest {
+        val vaultDir = tempFolder.newFolder("vault-archive-fav")
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+        val config = NoteConfigStore(dispatchers = dispatchers)
+        val service = createService(vaultDir)
+
+        val folder = service.createFolder("v1", "Projects")
+        assertEquals(VaultPath.of("Projects"), folder)
+        assertTrue(File(vaultDir, "Projects").isDirectory)
+
+        val original = VaultPath.of("Projects/Plan.md")
+        service.saveNote("v1", original, "# Plan\n")
+
+        assertTrue(service.toggleFavorite("v1", original))
+        assertEquals(setOf("Projects/Plan.md"), config.readBookmarkedPaths(vaultDir))
+
+        val archived = service.archiveNote("v1", original)
+        assertEquals(VaultPath.of("Archive/Projects/Plan.md"), archived)
+        assertTrue(NoteService.isArchivedPath(archived.value))
+        assertTrue(config.readBookmarkedPaths(vaultDir).isEmpty())
+
+        val restored = service.restoreNote("v1", archived)
+        assertEquals(original, restored)
+        assertFalse(File(vaultDir, archived.value).exists())
+        assertFalse(File(vaultDir, NoteService.ARCHIVE_FOLDER).exists())
+        assertEquals("# Plan\n", service.readNote("v1", original))
+    }
+
     private suspend fun TestScope.createService(
         vaultDir: File,
         lockManager: VaultLockManager = VaultLockManager(),

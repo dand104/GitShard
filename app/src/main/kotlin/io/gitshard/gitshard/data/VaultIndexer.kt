@@ -347,7 +347,11 @@ class VaultIndexer(
         pathIndex: VaultPathIndex,
     ): PreparedNoteIndex = withContext(dispatchers.default) {
         val parsed = parser.parse(content)
-        val title = parsed.title?.takeIf { it.isNotBlank() } ?: entry.path.nameWithoutExtension
+        val fileTitle = entry.path.nameWithoutExtension
+        val ftsTitle = parsed.title
+            ?.takeIf { it.isNotBlank() && !it.equals(fileTitle, ignoreCase = true) }
+            ?.let { "$fileTitle\n$it" }
+            ?: fileTitle
         val wordCount = countWords(parsed.searchableBody)
 
         val note = NoteEntity(
@@ -355,7 +359,7 @@ class VaultIndexer(
             path = entry.path.value,
             folderPath = entry.path.folderPath,
             name = entry.path.name,
-            title = title,
+            title = fileTitle,
             snippet = parsed.snippet,
             lastModified = entry.lastModified,
             fileSize = entry.fileSize,
@@ -364,7 +368,7 @@ class VaultIndexer(
 
         val fts = NoteFtsEntity(
             path = entry.path.value,
-            title = title,
+            title = ftsTitle,
             headings = parsed.headings.joinToString("\n") { it.text },
             aliases = parsed.frontmatter.aliases.joinToString("\n"),
             tags = parsed.tags.joinToString(" "),

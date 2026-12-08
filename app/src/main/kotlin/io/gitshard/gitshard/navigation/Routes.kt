@@ -12,7 +12,11 @@ sealed interface Route : NavKey {
     data object Workspace : Route
 
     @Serializable
-    data class Editor(val vaultId: String, val notePath: String) : Route
+    data class Editor(
+        val vaultId: String,
+        val notePath: String,
+        val isNew: Boolean = false,
+    ) : Route
 
     @Serializable
     data class Conflicts(val vaultId: String) : Route

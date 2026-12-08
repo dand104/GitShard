@@ -11,16 +11,49 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
+    primary = SlatePrimaryDark,
+    onPrimary = SlateOnPrimaryDark,
+    primaryContainer = SlatePrimaryContainerDark,
+    onPrimaryContainer = SlateOnPrimaryContainerDark,
+    secondary = SlateSecondaryDark,
+    secondaryContainer = SlateSecondaryContainerDark,
+    onSecondaryContainer = SlateOnSecondaryContainerDark,
+    tertiary = SlateTertiaryDark,
+    tertiaryContainer = SlateTertiaryContainerDark,
+    onTertiaryContainer = SlateOnTertiaryContainerDark,
+    background = SlateSurfaceDark,
+    surface = SlateSurfaceDark,
+    surfaceContainerLow = SlateSurfaceContainerLowDark,
+    surfaceContainer = SlateSurfaceContainerDark,
+    surfaceContainerHigh = SlateSurfaceContainerHighDark,
+    surfaceContainerHighest = SlateSurfaceContainerHighestDark,
+    onSurface = SlateOnSurfaceDark,
+    onSurfaceVariant = SlateOnSurfaceVariantDark,
+    outline = SlateOutlineDark,
+    outlineVariant = SlateOutlineVariantDark,
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
-
+    primary = SlatePrimaryLight,
+    onPrimary = SlateOnPrimaryLight,
+    primaryContainer = SlatePrimaryContainerLight,
+    onPrimaryContainer = SlateOnPrimaryContainerLight,
+    secondary = SlateSecondaryLight,
+    secondaryContainer = SlateSecondaryContainerLight,
+    onSecondaryContainer = SlateOnSecondaryContainerLight,
+    tertiary = SlateTertiaryLight,
+    tertiaryContainer = SlateTertiaryContainerLight,
+    onTertiaryContainer = SlateOnTertiaryContainerLight,
+    background = SlateSurfaceLight,
+    surface = SlateSurfaceLight,
+    surfaceContainerLow = SlateSurfaceContainerLowLight,
+    surfaceContainer = SlateSurfaceContainerLight,
+    surfaceContainerHigh = SlateSurfaceContainerHighLight,
+    surfaceContainerHighest = SlateSurfaceContainerHighestLight,
+    onSurface = SlateOnSurfaceLight,
+    onSurfaceVariant = SlateOnSurfaceVariantLight,
+    outline = SlateOutlineLight,
+    outlineVariant = SlateOutlineVariantLight,
 )
 
 @Composable

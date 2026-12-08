@@ -210,10 +210,107 @@ class NoteService internal constructor(
         lockManager.withWorkTreeLock(vaultId) {
             val vault = requireVault(vaultId)
             storage.rename(vault.rootDir, from, to)
+            runCatching {
+                config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { bookmarks ->
+                    if (from.value in bookmarks) (bookmarks - from.value) + to.value else bookmarks
+                }
+            }
             lockManager.markMutated(vaultId)
             reindexPaths(vaultId, vault.rootDir, listOf(from, to))
         }
         onVaultMutated(vaultId)
+    }
+
+    suspend fun renameNoteByTitle(
+        vaultId: String,
+        from: VaultPath,
+        newTitle: String,
+    ): VaultPath {
+        val trimmed = newTitle.trim()
+        val withoutExt = if (trimmed.endsWith(".md", ignoreCase = true)) trimmed.dropLast(3) else trimmed
+        val cleaned = withoutExt.replace(ILLEGAL_FILENAME_CHARS, " ").replace(MULTI_SPACE, " ").trim('.', ' ')
+        require(cleaned.isNotEmpty() && !cleaned.startsWith('.')) { "Invalid note name" }
+        val target = from.parent?.resolve("$cleaned.md") ?: VaultPath.of("$cleaned.md")
+        if (target == from) return from
+        renameNote(vaultId, from, target)
+        return target
+    }
+
+    suspend fun archiveNote(
+        vaultId: String,
+        path: VaultPath,
+    ): VaultPath {
+        if (isArchivedPath(path.value)) return path
+        val archivedPath = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val archiveParent = path.parent
+                ?.let { VaultPath.of("$ARCHIVE_FOLDER/${it.value}") }
+                ?: VaultPath.of(ARCHIVE_FOLDER)
+            val target = allocateUniqueMarkdownPath(vault.rootDir, archiveParent, path.nameWithoutExtension)
+            storage.rename(vault.rootDir, path, target)
+            runCatching {
+                config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { it - path.value }
+            }
+            lockManager.markMutated(vaultId)
+            reindexPaths(vaultId, vault.rootDir, listOf(path, target))
+            target
+        }
+        onVaultMutated(vaultId)
+        return archivedPath
+    }
+
+    suspend fun restoreNote(
+        vaultId: String,
+        path: VaultPath,
+    ): VaultPath {
+        if (!isArchivedPath(path.value)) return path
+        val restoredPath = lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            val stripped = path.value.removePrefix("$ARCHIVE_FOLDER/")
+            val original = VaultPath.ofOrNull(stripped) ?: VaultPath.of(path.name)
+            val target = allocateUniqueMarkdownPath(vault.rootDir, original.parent, original.nameWithoutExtension)
+            storage.rename(vault.rootDir, path, target)
+            storage.pruneEmptyDirectories(vault.rootDir, path.parent, VaultPath.of(ARCHIVE_FOLDER))
+            lockManager.markMutated(vaultId)
+            reindexPaths(vaultId, vault.rootDir, listOf(path, target))
+            target
+        }
+        onVaultMutated(vaultId)
+        return restoredPath
+    }
+
+    suspend fun toggleFavorite(
+        vaultId: String,
+        path: VaultPath,
+    ): Boolean {
+        val vault = requireVault(vaultId)
+        var isNowFavorite = false
+        config.updateBookmarkedPaths(vaultId, vault.rootDir) { current ->
+            if (path.value in current) {
+                isNowFavorite = false
+                current - path.value
+            } else {
+                isNowFavorite = true
+                current + path.value
+            }
+        }
+        return isNowFavorite
+    }
+
+    suspend fun createFolder(
+        vaultId: String,
+        name: String,
+        parentFolder: VaultPath? = null,
+    ): VaultPath {
+        val safeName = sanitizeFolderName(name)
+            ?: throw IllegalArgumentException("Invalid folder name")
+        val folderPath = parentFolder?.resolve(safeName) ?: VaultPath.of(safeName)
+        lockManager.withWorkTreeLock(vaultId) {
+            val vault = requireVault(vaultId)
+            storage.createFolder(vault.rootDir, folderPath)
+            lockManager.markMutated(vaultId, VaultMutationKind.STRUCTURE)
+        }
+        return folderPath
     }
 
     suspend fun deleteNote(
@@ -224,6 +321,12 @@ class NoteService internal constructor(
             val vault = requireVault(vaultId)
             val removed = storage.delete(vault.rootDir, path)
             if (removed) {
+                runCatching {
+                    config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { it - path.value }
+                }
+                if (isArchivedPath(path.value)) {
+                    storage.pruneEmptyDirectories(vault.rootDir, path.parent, VaultPath.of(ARCHIVE_FOLDER))
+                }
                 lockManager.markMutated(vaultId)
             }
             reindexPaths(vaultId, vault.rootDir, listOf(path))
@@ -389,13 +492,28 @@ class NoteService internal constructor(
         return cleaned.ifEmpty { "Untitled" }
     }
 
+    private fun sanitizeFolderName(rawName: String): String? {
+        val cleaned = rawName.trim()
+            .replace(ILLEGAL_FILENAME_CHARS, " ")
+            .replace(MULTI_SPACE, " ")
+            .trim('.', ' ')
+        if (cleaned.isEmpty() || cleaned.startsWith('.')) return null
+        return cleaned
+    }
+
     private suspend fun requireVault(vaultId: String): VaultConfig =
         vaultRegistry.getVault(vaultId)
             ?: throw IllegalStateException("Vault '$vaultId' is not registered")
 
-    private companion object {
-        val ILLEGAL_FILENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
-        val MULTI_SPACE = Regex("""\s+""")
-        val CONFLICT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm", Locale.US)
+    companion object {
+        const val ARCHIVE_FOLDER = "Archive"
+
+        fun isArchivedPath(path: String): Boolean =
+            path == ARCHIVE_FOLDER || path.startsWith("$ARCHIVE_FOLDER/")
+
+        private val ILLEGAL_FILENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
+        private val MULTI_SPACE = Regex("""\s+""")
+        private val CONFLICT_TIME_FORMAT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm", Locale.US)
     }
 }

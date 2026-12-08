@@ -57,6 +57,15 @@ interface NoteDao {
     @Query("SELECT * FROM notes WHERE vaultId = :vaultId AND path = :path")
     fun observeNote(vaultId: String, path: String): Flow<NoteEntity?>
 
+    @Query(
+        """
+        SELECT * FROM notes
+        WHERE vaultId = :vaultId AND path IN (:paths)
+        ORDER BY lastModified DESC, title COLLATE NOCASE ASC
+        """,
+    )
+    fun observeNotesByPaths(vaultId: String, paths: List<String>): Flow<List<NoteEntity>>
+
     @Query("SELECT * FROM notes WHERE vaultId = :vaultId AND path = :path")
     suspend fun getNote(vaultId: String, path: String): NoteEntity?
 

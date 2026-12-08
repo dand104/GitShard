@@ -69,6 +69,7 @@ import io.gitshard.gitshard.data.prefs.AppSettings
 import io.gitshard.gitshard.data.prefs.NewFileLocation
 import io.gitshard.gitshard.data.prefs.ThemeMode
 import io.gitshard.gitshard.ui.components.GitShardIcons
+import io.gitshard.gitshard.ui.components.StatusBanner
 
 @Composable
 fun SettingsScreen(
@@ -717,27 +718,6 @@ private fun InlineErrorBanner(message: String?) {
         enter = fadeIn() + expandVertically(),
         exit = fadeOut() + shrinkVertically(),
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = GitShardIcons.Warning,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = message.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
+        StatusBanner(message = message.orEmpty())
     }
 }

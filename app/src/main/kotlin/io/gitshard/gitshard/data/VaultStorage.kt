@@ -227,6 +227,28 @@ class VaultStorage(
         Files.deleteIfExists(path.resolveIn(vaultRoot).toPath())
     }
 
+    suspend fun pruneEmptyDirectories(
+        vaultRoot: File,
+        startFolder: VaultPath?,
+        boundaryFolder: VaultPath,
+    ) = withContext(dispatchers.io) {
+        var current = startFolder ?: return@withContext
+        val boundaryPrefix = "${boundaryFolder.value}/"
+        while (current == boundaryFolder || current.value.startsWith(boundaryPrefix)) {
+            val dir = current.resolveIn(vaultRoot).toPath()
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) break
+            val isEmpty = try {
+                Files.list(dir).use { !it.findFirst().isPresent }
+            } catch (_: IOException) {
+                false
+            }
+            if (!isEmpty) break
+            runCatching { Files.deleteIfExists(dir) }
+            if (current == boundaryFolder) break
+            current = current.parent ?: break
+        }
+    }
+
     suspend fun createFolder(vaultRoot: File, folderPath: VaultPath) = withContext(dispatchers.io) {
         Files.createDirectories(folderPath.resolveIn(vaultRoot).toPath())
         Unit

@@ -1,4 +1,4 @@
-package io.gitshard.gitshard.feature.files
+package io.gitshard.gitshard.feature.workspace
 
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.ViewModelStore
@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -50,7 +51,7 @@ import java.io.File
 import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class FileTreeViewModelTest {
+class WorkspaceViewModelTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -76,13 +77,13 @@ class FileTreeViewModelTest {
             dispatchers = dispatchers,
             syncVaultIndex = { _, _ -> throw IOException("Disk read error") },
         )
-        val store = ViewModelStore().apply { put("ft", vm) }
+        val store = ViewModelStore().apply { put("ws", vm) }
         runCurrent()
 
         val stateJob = launch { vm.uiState.collect {} }
         runCurrent()
         assertFalse(vm.uiState.value.isIndexing)
-        assertEquals(FileTreeEvent.ShowMessage("Disk read error"), vm.events.first())
+        assertEquals(WorkspaceEvent.ShowMessage("Disk read error"), vm.events.first())
 
         stateJob.cancel()
         store.clear()
@@ -110,7 +111,7 @@ class FileTreeViewModelTest {
             notesByVault = { id -> if (id == "v1") notesV1 else notesV2 },
             dispatchers = dispatchers,
         )
-        val store = ViewModelStore().apply { put("ft", vm) }
+        val store = ViewModelStore().apply { put("ws", vm) }
         val stateJob = launch { vm.uiState.collect {} }
 
         testScheduler.runCurrent()
@@ -168,7 +169,7 @@ class FileTreeViewModelTest {
             },
             vaultMutations = mutations,
         )
-        val store = ViewModelStore().apply { put("ft", vm) }
+        val store = ViewModelStore().apply { put("ws", vm) }
         val stateJob = launch { vm.uiState.collect {} }
         runCurrent()
         val initialReads = diskReads
@@ -215,18 +216,18 @@ class FileTreeViewModelTest {
                 true
             },
         )
-        val store = ViewModelStore().apply { put("ft", vm) }
+        val store = ViewModelStore().apply { put("ws", vm) }
         val stateJob = launch { vm.uiState.collect {} }
         runCurrent()
 
         vm.syncWithMessage("   ")
         runCurrent()
-        assertEquals(FileTreeEvent.ShowMessage("Enter a commit message"), vm.events.first())
+        assertEquals(WorkspaceEvent.ShowMessage("Enter a commit message"), vm.events.first())
 
         vm.syncWithMessage("  Manual snapshot  ")
         runCurrent()
         assertEquals(listOf<String?>("Manual snapshot"), committedMessages)
-        assertEquals(FileTreeEvent.ShowMessage("Changes committed and synced"), vm.events.first())
+        assertEquals(WorkspaceEvent.ShowMessage("Changes committed and synced"), vm.events.first())
         assertTrue(vm.uiState.value.lastSyncedAtEpochMillis != null)
 
         vm.clearLockAndSync()
@@ -259,7 +260,7 @@ class FileTreeViewModelTest {
         onCommit: suspend (File, String?, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
         onFetch: suspend (File, GitCredentials) -> FetchResult = { _, _ -> FetchResult.Fetched },
         onClearStaleLocks: suspend (File) -> Boolean = { false },
-    ): FileTreeViewModel {
+    ): WorkspaceViewModel {
         val prefs = AppPreferences(InMemoryDataStore(emptyPreferences()))
         val credentials = CredentialsStore(
             dataStore = InMemoryDataStore(emptyPreferences()),
@@ -288,7 +289,7 @@ class FileTreeViewModelTest {
             reindexPaths = { _, _, _ -> },
             config = NoteConfigStore(dispatchers = dispatchers),
         )
-        return FileTreeViewModel(
+        return WorkspaceViewModel(
             vaultRegistry = registry,
             observeNotesInFolder = { vaultId, folderPath ->
                 notesByVault(vaultId).map { notes ->
@@ -305,8 +306,18 @@ class FileTreeViewModelTest {
                         .map { (folderPath, count) -> FolderNoteCount(folderPath, count) }
                 }
             },
+            observeNotesByPaths = { vaultId, paths ->
+                val wanted = paths.toSet()
+                notesByVault(vaultId).map { notes -> notes.filter { it.path in wanted } }
+            },
+            searchNotesFts = { _, _, _ -> flowOf(emptyList()) },
+            filterNotesByTag = { _, _ -> flowOf(emptyList()) },
+            observeTasks = { _, _ -> flowOf(emptyList()) },
+            observeTagCounts = { _ -> flowOf(emptyList()) },
+            observeNotesByTag = { _, _ -> flowOf(emptyList()) },
             listDirectEntries = listDirectEntries,
             readShowUnsupportedFiles = { false },
+            readBookmarkedPaths = { emptySet() },
             vaultMutations = vaultMutations,
             syncVaultIndex = syncVaultIndex,
             noteService = noteService,

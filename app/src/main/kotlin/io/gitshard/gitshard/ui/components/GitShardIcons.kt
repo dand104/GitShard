@@ -12,8 +12,19 @@ object GitShardIcons {
         vectorIcon("Add", "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z")
     }
 
+    val Archive: ImageVector by lazy {
+        vectorIcon(
+            "Archive",
+            "M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM6.24 5h11.52l.83 1H5.42l.82-1zM5 19V8h14v11H5zm8.45-9h-2.9v3H8l4 4 4-4h-2.55z",
+        )
+    }
+
     val ArrowBack: ImageVector by lazy {
         vectorIcon("ArrowBack", "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z")
+    }
+
+    val ArrowDropDown: ImageVector by lazy {
+        vectorIcon("ArrowDropDown", "M7 10l5 5 5-5z")
     }
 
     val Attachment: ImageVector by lazy {
@@ -50,6 +61,13 @@ object GitShardIcons {
         vectorIcon(
             "Code",
             "M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z",
+        )
+    }
+
+    val CreateNewFolder: ImageVector by lazy {
+        vectorIcon(
+            "CreateNewFolder",
+            "M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm0 12H4V6h5.17l2 2H20v10zm-8-4h2v2h2v-2h2v-2h-2v-2h-2v2h-2z",
         )
     }
 
@@ -104,13 +122,6 @@ object GitShardIcons {
         )
     }
 
-    val MoreVert: ImageVector by lazy {
-        vectorIcon(
-            "MoreVert",
-            "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z",
-        )
-    }
-
     val Note: ImageVector by lazy {
         vectorIcon(
             "Note",
@@ -123,6 +134,13 @@ object GitShardIcons {
             "Redo",
             "M18.4 10.6C16.55 8.99 14.15 8 11.5 8c-4.65 0-8.58 3.03-9.96 7.22L3.9 16c1.05-3.19 4.05-5.5 7.6-5.5 " +
                 "1.95 0 3.73.72 5.12 1.88L13 16h9V7l-3.6 3.6z",
+        )
+    }
+
+    val Search: ImageVector by lazy {
+        vectorIcon(
+            "Search",
+            "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
         )
     }
 
@@ -139,11 +157,22 @@ object GitShardIcons {
         )
     }
 
-    val SwapVault: ImageVector by lazy {
+    val Star: ImageVector by lazy {
         vectorIcon(
-            "SwapVault",
-            "M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z",
+            "Star",
+            "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z",
         )
+    }
+
+    val StarOutline: ImageVector by lazy {
+        vectorIcon(
+            "StarOutline",
+            "M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z",
+        )
+    }
+
+    val Tag: ImageVector by lazy {
+        vectorIcon("Tag", "M20 10V8h-4V4h-2v4h-4V4H8v4H4v2h4v4H4v2h4v4h2v-4h4v4h2v-4h4v-2h-4v-4h4zm-6 4h-4v-4h4v4z")
     }
 
     val Sync: ImageVector by lazy {
@@ -158,6 +187,13 @@ object GitShardIcons {
         vectorIcon(
             "Today",
             "M19 3h-1V1h-2v2H8V1H6v2H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16H5V8h14v11zM7 10h5v5H7z",
+        )
+    }
+
+    val Unarchive: ImageVector by lazy {
+        vectorIcon(
+            "Unarchive",
+            "M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM6.24 5h11.52l.83 1H5.42l.82-1zM5 19V8h14v11H5zm3-5h2.55v3h2.9v-3H16l-4-4z",
         )
     }
 
