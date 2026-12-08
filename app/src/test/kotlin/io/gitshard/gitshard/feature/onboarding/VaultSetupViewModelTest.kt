@@ -2,22 +2,13 @@ package io.gitshard.gitshard.feature.onboarding
 
 import androidx.datastore.preferences.core.emptyPreferences
 import io.gitshard.gitshard.core.AppDispatchers
-import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.VaultStorage
 import io.gitshard.gitshard.data.prefs.CredentialsStore
 import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
-import io.gitshard.gitshard.git.CommitResult
-import io.gitshard.gitshard.git.FetchResult
-import io.gitshard.gitshard.git.GitAuthor
-import io.gitshard.gitshard.git.GitClient
-import io.gitshard.gitshard.git.GitCommit
 import io.gitshard.gitshard.git.GitCredentials
-import io.gitshard.gitshard.git.GitRepoState
-import io.gitshard.gitshard.git.GitStatusSnapshot
-import io.gitshard.gitshard.git.PullResult
-import io.gitshard.gitshard.git.PushResult
 import io.gitshard.gitshard.git.jgit.JGitClient
+import io.gitshard.gitshard.testutil.FakeGitClient
 import io.gitshard.gitshard.testutil.InMemoryDataStore
 import io.gitshard.gitshard.testutil.IsolatedJGitRule
 import kotlinx.coroutines.Dispatchers
@@ -149,30 +140,13 @@ class VaultSetupViewModelTest {
         var clearedIndexId: String? = null
         var createdDir: File? = null
 
-        val failingGit = object : GitClient {
-            override suspend fun init(repoDir: File, defaultBranch: String) = Unit
-            override suspend fun clone(remoteUrl: String, targetDir: File, credentials: GitCredentials, branch: String?) {
+        val failingGit = FakeGitClient(
+            onClone = { _, targetDir, _, _ ->
                 createdDir = targetDir
                 targetDir.mkdirs()
                 File(targetDir, "partial.tmp").writeText("partial")
-            }
-            override suspend fun fetch(repoDir: File, credentials: GitCredentials) = FetchResult.NoRemote
-            override suspend fun mergeFetched(repoDir: File, author: GitAuthor) = PullResult.UpToDate
-            override suspend fun isGitRepository(dir: File): Boolean = true
-            override suspend fun status(repoDir: File): GitStatusSnapshot =
-                GitStatusSnapshot("main", GitRepoState.CLEAN, emptyList(), emptySet())
-            override suspend fun commitAllIfDirty(repoDir: File, message: String, author: GitAuthor) =
-                CommitResult.NothingToCommit
-            override suspend fun pull(repoDir: File, credentials: GitCredentials, author: GitAuthor) = PullResult.UpToDate
-            override suspend fun push(repoDir: File, credentials: GitCredentials) = PushResult.UpToDate
-            override suspend fun diffPaths(repoDir: File, fromCommit: String?, toCommit: String) = emptySet<VaultPath>()
-            override suspend fun log(repoDir: File, limit: Int) = emptyList<GitCommit>()
-            override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) = Unit
-            override suspend fun abortMerge(repoDir: File) = Unit
-            override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) = Unit
-            override suspend fun clearStaleLocks(repoDir: File) = false
-            override suspend fun releaseLock(repoDir: File) = Unit
-        }
+            },
+        )
 
         val vm = VaultSetupViewModel(
             vaultsRootDir = vaultsRoot,

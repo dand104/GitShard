@@ -392,6 +392,56 @@ class JGitClientTest {
     }
 
     @Test
+    fun `generates informative default commit messages when message is omitted`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+        val repoDir = tempFolder.newFolder("auto-msg-vault")
+        client.init(repoDir)
+
+        AtomicFileWriter.writeText(File(repoDir, "Daily/2026-12-08.md"), "# Daily\n")
+        assertTrue(client.commitAllIfDirty(repoDir) is CommitResult.Committed)
+
+        AtomicFileWriter.writeText(File(repoDir, "Daily/2026-12-08.md"), "# Daily updated\n")
+        AtomicFileWriter.writeText(File(repoDir, "Home.md"), "# Home\n")
+        assertTrue(client.commitAllIfDirty(repoDir, message = "   ") is CommitResult.Committed)
+
+        listOf("A.md", "B.md", "C.md", "D.md").forEach { name ->
+            AtomicFileWriter.writeText(File(repoDir, name), "# $name\n")
+        }
+        assertTrue(client.commitAllIfDirty(repoDir) is CommitResult.Committed)
+
+        val messages = client.log(repoDir, limit = 3).map { it.shortMessage }
+        assertEquals(listOf("Add 4 notes", "Update 2026-12-08.md, Home.md", "Add 2026-12-08.md"), messages)
+    }
+
+    @Test
+    fun `reports aheadCount for unpushed commits including empty remote and zero for local-only repo`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val client = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))
+
+        val localOnly = tempFolder.newFolder("ahead-local-only")
+        client.init(localOnly)
+        AtomicFileWriter.writeText(File(localOnly, "Note.md"), "# Local\n")
+        client.commitAllIfDirty(localOnly)
+        assertEquals(0, client.status(localOnly).aheadCount)
+
+        val bareRemote = tempFolder.newFolder("ahead-remote.git")
+        Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
+        val cloned = File(tempFolder.root, "ahead-clone")
+        client.clone(bareRemote.toURI().toString(), cloned)
+        assertEquals(0, client.status(cloned).aheadCount)
+
+        AtomicFileWriter.writeText(File(cloned, "One.md"), "# One\n")
+        client.commitAllIfDirty(cloned)
+        assertEquals(1, client.status(cloned).aheadCount)
+        assertTrue(client.status(cloned).hasPendingSync)
+
+        assertEquals(PushResult.Pushed, client.push(cloned))
+        assertEquals(0, client.status(cloned).aheadCount)
+        assertFalse(client.status(cloned).hasPendingSync)
+    }
+
+    @Test
     fun `cancelling coroutine aborts active JGit clone before checkout completes`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val seedClient = JGitClient(AppDispatchers(io = dispatcher, default = dispatcher, main = dispatcher))

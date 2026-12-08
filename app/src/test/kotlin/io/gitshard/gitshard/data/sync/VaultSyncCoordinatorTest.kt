@@ -12,9 +12,7 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryState
 import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.git.CommitResult
 import io.gitshard.gitshard.git.FetchResult
-import io.gitshard.gitshard.git.GitAuthor
 import io.gitshard.gitshard.git.GitClient
-import io.gitshard.gitshard.git.GitCommit
 import io.gitshard.gitshard.git.GitCredentials
 import io.gitshard.gitshard.git.GitErrorKind
 import io.gitshard.gitshard.git.GitException
@@ -24,6 +22,7 @@ import io.gitshard.gitshard.git.PullResult
 import io.gitshard.gitshard.git.PushResult
 import io.gitshard.gitshard.git.SyncResult
 import io.gitshard.gitshard.git.jgit.JGitClient
+import io.gitshard.gitshard.testutil.FakeGitClient
 import io.gitshard.gitshard.testutil.InMemoryDataStore
 import io.gitshard.gitshard.testutil.IsolatedJGitRule
 import kotlinx.coroutines.CompletableDeferred
@@ -848,6 +847,46 @@ class VaultSyncCoordinatorTest {
         assertEquals(1, pulls)
     }
 
+    @Test
+    fun `refreshRepoStatus restores pending dirty state and conflicts on cold start`() = runTest {
+        val dispatchers = testDispatchers()
+        val gitClient = JGitClient(dispatchers)
+        val (desktopDir, mobileDir, remoteUri) = createPairedJGitRepos(gitClient)
+
+        AtomicFileWriter.writeText(File(mobileDir, "Offline.md"), "# Offline\n")
+        gitClient.commitAllIfDirty(mobileDir)
+
+        val harness = createHarness(gitClient = gitClient, dispatchers = dispatchers)
+        harness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+            setActive = true,
+        )
+        assertFalse(harness.coordinator.observeHasPendingChanges("v1").first())
+
+        val statusAfterColdStart = harness.coordinator.refreshRepoStatus("v1")
+        assertEquals(1, statusAfterColdStart?.aheadCount)
+        assertTrue(harness.coordinator.observeHasPendingChanges("v1").first())
+
+        assertTrue(harness.coordinator.sync("v1") is SyncResult.Synced)
+        assertFalse(harness.coordinator.observeHasPendingChanges("v1").first())
+
+        assertTrue(gitClient.pull(desktopDir) is PullResult.Merged)
+        AtomicFileWriter.writeText(File(desktopDir, "Home.md"), "# Desktop\n")
+        gitClient.commitAllIfDirty(desktopDir)
+        assertEquals(PushResult.Pushed, gitClient.push(desktopDir))
+        AtomicFileWriter.writeText(File(mobileDir, "Home.md"), "# Mobile\n")
+        gitClient.commitAllIfDirty(mobileDir)
+        assertTrue(gitClient.pull(mobileDir) is PullResult.Conflicts)
+
+        val freshHarness = createHarness(gitClient = gitClient, dispatchers = dispatchers)
+        freshHarness.registry.upsert(
+            VaultConfig(id = "v1", name = "Notes", rootPath = mobileDir.path, remoteUrl = remoteUri),
+        )
+        freshHarness.coordinator.refreshRepoStatus("v1")
+        val restoredState = freshHarness.coordinator.observeState("v1").first()
+        assertTrue(restoredState is VaultSyncState.Conflicts && VaultPath.of("Home.md") in restoredState.paths)
+    }
+
     private suspend fun createPairedJGitRepos(gitClient: JGitClient): Triple<File, File, String> {
         val bareRemote = tempFolder.newFolder("remote.git")
         Git.init().setDirectory(bareRemote).setBare(true).setInitialBranch("main").call().close()
@@ -939,45 +978,5 @@ class VaultSyncCoordinatorTest {
         override fun cancelSessionSync() {
             cancelCalls++
         }
-    }
-
-    private class FakeGitClient(
-        private val onIsRepo: (File) -> Boolean = { true },
-        private val onCommit: suspend (File, String, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
-        private val onFetch: suspend (File, GitCredentials) -> FetchResult = { _, _ -> FetchResult.Fetched },
-        private val onPull: suspend (File, GitCredentials, GitAuthor) -> PullResult = { _, _, _ -> PullResult.UpToDate },
-        private val onPush: suspend (File, GitCredentials) -> PushResult = { _, _ -> PushResult.UpToDate },
-        private val onStatus: suspend (File) -> GitStatusSnapshot = {
-            GitStatusSnapshot("main", GitRepoState.CLEAN, emptyList(), emptySet())
-        },
-        private val onMarkResolved: suspend (File, VaultPath, Boolean) -> Unit = { _, _, _ -> },
-        private val onAbortMerge: suspend (File) -> Unit = {},
-        private val onSetRemoteUrl: suspend (File, String?, String) -> Unit = { _, _, _ -> },
-        private val onClearStaleLocks: suspend (File) -> Boolean = { false },
-        private val onReleaseLock: suspend (File) -> Unit = {},
-    ) : GitClient {
-        override suspend fun init(repoDir: File, defaultBranch: String) = Unit
-        override suspend fun clone(remoteUrl: String, targetDir: File, credentials: GitCredentials, branch: String?) = Unit
-        override suspend fun isGitRepository(dir: File): Boolean = onIsRepo(dir)
-        override suspend fun status(repoDir: File): GitStatusSnapshot = onStatus(repoDir)
-        override suspend fun commitAllIfDirty(repoDir: File, message: String, author: GitAuthor): CommitResult =
-            onCommit(repoDir, message, author)
-        override suspend fun fetch(repoDir: File, credentials: GitCredentials): FetchResult =
-            onFetch(repoDir, credentials)
-        override suspend fun mergeFetched(repoDir: File, author: GitAuthor): PullResult =
-            onPull(repoDir, GitCredentials.None, author)
-        override suspend fun pull(repoDir: File, credentials: GitCredentials, author: GitAuthor): PullResult =
-            onPull(repoDir, credentials, author)
-        override suspend fun push(repoDir: File, credentials: GitCredentials): PushResult =
-            onPush(repoDir, credentials)
-        override suspend fun diffPaths(repoDir: File, fromCommit: String?, toCommit: String): Set<VaultPath> = emptySet()
-        override suspend fun log(repoDir: File, limit: Int): List<GitCommit> = emptyList()
-        override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) =
-            onMarkResolved(repoDir, path, deleted)
-        override suspend fun abortMerge(repoDir: File) = onAbortMerge(repoDir)
-        override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) =
-            onSetRemoteUrl(repoDir, remoteUrl, defaultBranch)
-        override suspend fun clearStaleLocks(repoDir: File): Boolean = onClearStaleLocks(repoDir)
-        override suspend fun releaseLock(repoDir: File) = onReleaseLock(repoDir)
     }
 }

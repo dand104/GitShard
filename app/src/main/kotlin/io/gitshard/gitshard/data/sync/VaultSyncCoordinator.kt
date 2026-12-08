@@ -20,6 +20,7 @@ import io.gitshard.gitshard.git.GitClient
 import io.gitshard.gitshard.git.GitCredentials
 import io.gitshard.gitshard.git.GitErrorKind
 import io.gitshard.gitshard.git.GitException
+import io.gitshard.gitshard.git.GitStatusSnapshot
 import io.gitshard.gitshard.git.PullResult
 import io.gitshard.gitshard.git.PushResult
 import io.gitshard.gitshard.git.SyncResult
@@ -48,9 +49,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.time.Clock
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -257,6 +255,59 @@ class VaultSyncCoordinator internal constructor(
         commitMessage = commitMessage,
         cancelPendingTimer = true,
     )
+
+    suspend fun refreshRepoStatus(vaultId: String): GitStatusSnapshot? = withSyncLock(vaultId) {
+        val vault = vaultRegistry.getVault(vaultId) ?: return@withSyncLock null
+        if (!vault.rootDir.isDirectory || !gitClient.isGitRepository(vault.rootDir)) {
+            return@withSyncLock null
+        }
+        val (status, observedVersion) = try {
+            lockManager.withWorkTreeLock(vaultId) {
+                val version = lockManager.mutationVersion(vaultId)
+                gitClient.status(vault.rootDir) to version
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withSyncLock null
+        }
+
+        val currentState = _syncStates.value[vaultId]
+        when {
+            status.hasConflicts -> {
+                cancelForegroundTimer(vaultId)
+                if (currentState !is VaultSyncState.Conflicts || currentState.paths != status.conflictingPaths) {
+                    updateState(vaultId, VaultSyncState.Conflicts(clock.millis(), status.conflictingPaths))
+                }
+            }
+
+            status.hasPendingSync -> {
+                if (currentState is VaultSyncState.Conflicts) {
+                    updateState(vaultId, VaultSyncState.Idle)
+                }
+                dirtySinceEpochMillis.putIfAbsent(vaultId, clock.millis())
+                _dirtyVaults.update { it + vaultId }
+                val isPermanentFailure = (currentState as? VaultSyncState.Failed)?.errorKind?.isRetryable == false
+                if (!isPermanentFailure) {
+                    lifecycleMutex.withLock {
+                        if (isInForeground.get()) {
+                            armForegroundTimerLocked(vaultId, appPreferences.current())
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                if (currentState is VaultSyncState.Conflicts) {
+                    updateState(vaultId, VaultSyncState.Idle)
+                }
+                if (lockManager.mutationVersion(vaultId) == observedVersion) {
+                    clearDirty(vaultId)
+                }
+            }
+        }
+        status
+    }
 
     suspend fun loadConflicts(vaultId: String): List<ConflictFile> = withSyncLock(vaultId) {
         val vault = vaultRegistry.getVault(vaultId) ?: return@withSyncLock emptyList()
@@ -513,10 +564,10 @@ class VaultSyncCoordinator internal constructor(
                 }
             }
 
-            val effectiveMessage = commitMessage?.trim()?.takeIf { it.isNotEmpty() } ?: defaultCommitMessage()
+            val explicitMessage = commitMessage?.trim()?.takeIf { it.isNotEmpty() }
             updateState(vaultId, VaultSyncState.Syncing(SyncPhase.COMMITTING))
             val (initialCommit, initialVersion) = lockManager.withWorkTreeLock(vaultId) {
-                gitClient.commitAllIfDirty(vault.rootDir, effectiveMessage, vault.author) to
+                gitClient.commitAllIfDirty(vault.rootDir, explicitMessage, vault.author) to
                     lockManager.mutationVersion(vaultId)
             }
             var committedId: String? = when (initialCommit) {
@@ -554,7 +605,7 @@ class VaultSyncCoordinator internal constructor(
                 val mergeOutcome = lockManager.withWorkTreeLock(vaultId) {
                     val currentVersion = lockManager.mutationVersion(vaultId)
                     if (currentVersion != syncedWorkTreeVersion) {
-                        when (val preMergeCommit = gitClient.commitAllIfDirty(vault.rootDir, effectiveMessage, vault.author)) {
+                        when (val preMergeCommit = gitClient.commitAllIfDirty(vault.rootDir, explicitMessage, vault.author)) {
                             is CommitResult.Committed -> committedId = preMergeCommit.commitId
                             CommitResult.NothingToCommit -> Unit
                             is CommitResult.HasConflicts -> {
@@ -860,9 +911,6 @@ class VaultSyncCoordinator internal constructor(
         SyncResult.UpToDate
     }
 
-    private fun defaultCommitMessage(): String =
-        "GitShard sync ${COMMIT_TIME_FORMAT.format(ZonedDateTime.now(clock))}"
-
     private fun Throwable.readableMessage(): String =
         generateSequence(this) { it.cause }.firstNotNullOfOrNull { it.message?.trim()?.takeIf(String::isNotEmpty) }
             ?: javaClass.simpleName
@@ -880,6 +928,5 @@ class VaultSyncCoordinator internal constructor(
     companion object {
         private const val MAX_PUSH_ATTEMPTS = 2
         internal const val BACKGROUND_SYNC_DELAY_SECONDS = 20L
-        private val COMMIT_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
     }
 }

@@ -287,6 +287,7 @@ class FileTreeViewModel internal constructor(
                 currentFolder.value = ""
                 if (vault != null) {
                     reindexActiveVault(vault)
+                    syncCoordinator.refreshRepoStatus(vault.id)
                 }
             }
         }

@@ -2,6 +2,7 @@ package io.gitshard.gitshard.git.jgit
 
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
+import io.gitshard.gitshard.git.CommitMessageGenerator
 import io.gitshard.gitshard.git.CommitResult
 import io.gitshard.gitshard.git.ConflictParser
 import io.gitshard.gitshard.git.FetchResult
@@ -37,6 +38,7 @@ import org.eclipse.jgit.dircache.DirCacheCheckout
 import org.eclipse.jgit.dircache.DirCacheEntry
 import org.eclipse.jgit.errors.CheckoutConflictException as CoreCheckoutConflictException
 import org.eclipse.jgit.lib.BranchConfig
+import org.eclipse.jgit.lib.BranchTrackingStatus
 import org.eclipse.jgit.lib.ConfigConstants
 import org.eclipse.jgit.lib.Constants
 import org.eclipse.jgit.lib.ObjectId
@@ -139,6 +141,7 @@ class JGitClient internal constructor(
     override suspend fun status(repoDir: File): GitStatusSnapshot =
         withRepoLock(repoDir) {
             openGit(repoDir).use { git ->
+                val repo = git.repository
                 val status = git.status().call()
                 val changes = ArrayList<FileChange>()
                 val conflicting = LinkedHashSet<VaultPath>()
@@ -181,17 +184,18 @@ class JGitClient internal constructor(
                 }
 
                 GitStatusSnapshot(
-                    branch = git.repository.branch,
-                    repoState = git.repository.repositoryState.toGitRepoState(),
+                    branch = repo.branch,
+                    repoState = repo.repositoryState.toGitRepoState(),
                     changes = changes.sortedBy { it.path },
                     conflictingPaths = conflicting,
+                    aheadCount = computeAheadCount(git, repo),
                 )
             }
         }
 
     override suspend fun commitAllIfDirty(
         repoDir: File,
-        message: String,
+        message: String?,
         author: GitAuthor,
     ): CommitResult = withRepoLock(repoDir) {
         openGit(repoDir).use { git ->
@@ -243,6 +247,14 @@ class JGitClient internal constructor(
                 return@withRepoLock CommitResult.NothingToCommit
             }
 
+            val effectiveMessage = message?.trim()?.takeIf { it.isNotEmpty() }
+                ?: CommitMessageGenerator.generate(
+                    added = currentStatus.added + currentStatus.untracked,
+                    modified = currentStatus.changed + currentStatus.modified + resolvedRawPaths,
+                    deleted = currentStatus.removed + currentStatus.missing,
+                    isMergeCompletion = isMergeCompletion,
+                )
+
             if (currentStatus.untracked.isNotEmpty() || currentStatus.modified.isNotEmpty()) {
                 git.add().addFilepattern(".").call()
             }
@@ -252,7 +264,7 @@ class JGitClient internal constructor(
 
             val ident = PersonIdent(author.name, author.email)
             val commit = git.commit()
-                .setMessage(message)
+                .setMessage(effectiveMessage)
                 .setAuthor(ident)
                 .setCommitter(ident)
                 .setSign(false)
@@ -717,6 +729,40 @@ class JGitClient internal constructor(
         else -> null
     }
 
+    private fun computeAheadCount(git: Git, repo: Repository): Int {
+        val fullBranch = repo.fullBranch?.takeIf { it.startsWith(Constants.R_HEADS) } ?: return 0
+        val branchName = Repository.shortenRefName(fullBranch)
+        BranchTrackingStatus.of(repo, branchName)?.let { return it.aheadCount }
+
+        val headId = repo.resolve(Constants.HEAD) ?: return 0
+        val remoteName = resolveRemoteName(git, branchName) ?: return 0
+        val branchConfig = BranchConfig(repo.config, branchName)
+        val trackingRefName = branchConfig.trackingBranch?.takeIf { it.isNotBlank() }
+            ?: "${Constants.R_REMOTES}$remoteName/$branchName"
+        val trackingId = repo.exactRef(trackingRefName)?.objectId
+        if (headId == trackingId) return 0
+        return countReachableCommits(repo, fromId = headId, excludeId = trackingId)
+    }
+
+    private fun countReachableCommits(
+        repo: Repository,
+        fromId: ObjectId,
+        excludeId: ObjectId?,
+        limit: Int = MAX_AHEAD_COUNT,
+    ): Int = RevWalk(repo).use { walk ->
+        walk.markStart(walk.parseCommit(fromId))
+        if (excludeId != null) {
+            walk.markUninteresting(walk.parseCommit(excludeId))
+        }
+        var count = 0
+        val iterator = walk.iterator()
+        while (iterator.hasNext() && count < limit) {
+            iterator.next()
+            count++
+        }
+        count
+    }
+
     private fun resolveRemoteName(git: Git, branchName: String?): String? {
         if (!branchName.isNullOrBlank()) {
             val trackingRemote = BranchConfig(git.repository.config, branchName).remote
@@ -819,5 +865,6 @@ class JGitClient internal constructor(
 
     private companion object {
         const val DEFAULT_BRANCH = "main"
+        const val MAX_AHEAD_COUNT = 100
     }
 }

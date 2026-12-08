@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModelStore
 import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultMutation
 import io.gitshard.gitshard.core.VaultMutationKind
-import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
 import io.gitshard.gitshard.data.VaultDirectEntries
 import io.gitshard.gitshard.data.VaultStorage
@@ -21,13 +20,8 @@ import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
 import io.gitshard.gitshard.git.CommitResult
 import io.gitshard.gitshard.git.FetchResult
 import io.gitshard.gitshard.git.GitAuthor
-import io.gitshard.gitshard.git.GitClient
-import io.gitshard.gitshard.git.GitCommit
 import io.gitshard.gitshard.git.GitCredentials
-import io.gitshard.gitshard.git.GitRepoState
-import io.gitshard.gitshard.git.GitStatusSnapshot
-import io.gitshard.gitshard.git.PullResult
-import io.gitshard.gitshard.git.PushResult
+import io.gitshard.gitshard.testutil.FakeGitClient
 import io.gitshard.gitshard.testutil.InMemoryDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -204,7 +198,7 @@ class FileTreeViewModelTest {
         val registry = VaultRegistryStore(InMemoryDataStore(VaultRegistryState()), dispatchers)
         registry.upsert(VaultConfig(id = "v1", name = "One", rootPath = vaultDir.path), setActive = true)
 
-        val committedMessages = ArrayList<String>()
+        val committedMessages = ArrayList<String?>()
         var locksCleared = false
 
         val vm = createViewModel(
@@ -231,7 +225,7 @@ class FileTreeViewModelTest {
 
         vm.syncWithMessage("  Manual snapshot  ")
         runCurrent()
-        assertEquals(listOf("Manual snapshot"), committedMessages)
+        assertEquals(listOf<String?>("Manual snapshot"), committedMessages)
         assertEquals(FileTreeEvent.ShowMessage("Changes committed and synced"), vm.events.first())
         assertTrue(vm.uiState.value.lastSyncedAtEpochMillis != null)
 
@@ -262,7 +256,7 @@ class FileTreeViewModelTest {
         listDirectEntries: suspend (File, String) -> VaultDirectEntries = { _, _ -> VaultDirectEntries() },
         vaultMutations: Flow<VaultMutation> = emptyFlow(),
         syncVaultIndex: suspend (String, File) -> Unit = { _, _ -> },
-        onCommit: suspend (File, String, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
+        onCommit: suspend (File, String?, GitAuthor) -> CommitResult = { _, _, _ -> CommitResult.NothingToCommit },
         onFetch: suspend (File, GitCredentials) -> FetchResult = { _, _ -> FetchResult.Fetched },
         onClearStaleLocks: suspend (File) -> Boolean = { false },
     ): FileTreeViewModel {
@@ -273,47 +267,11 @@ class FileTreeViewModelTest {
             decrypt = { e, _ -> e },
             dispatchers = dispatchers,
         )
-        val fakeGit = object : GitClient {
-            override suspend fun init(repoDir: File, defaultBranch: String) = Unit
-            override suspend fun clone(
-                remoteUrl: String,
-                targetDir: File,
-                credentials: GitCredentials,
-                branch: String?,
-            ) = Unit
-
-            override suspend fun isGitRepository(dir: File): Boolean = true
-            override suspend fun status(repoDir: File) =
-                GitStatusSnapshot("main", GitRepoState.CLEAN, emptyList(), emptySet())
-
-            override suspend fun commitAllIfDirty(
-                repoDir: File,
-                message: String,
-                author: GitAuthor,
-            ) = onCommit(repoDir, message, author)
-
-            override suspend fun fetch(repoDir: File, credentials: GitCredentials) = onFetch(repoDir, credentials)
-            override suspend fun mergeFetched(repoDir: File, author: GitAuthor) = PullResult.UpToDate
-            override suspend fun pull(
-                repoDir: File,
-                credentials: GitCredentials,
-                author: GitAuthor,
-            ) = PullResult.UpToDate
-
-            override suspend fun push(repoDir: File, credentials: GitCredentials) = PushResult.UpToDate
-            override suspend fun diffPaths(
-                repoDir: File,
-                fromCommit: String?,
-                toCommit: String,
-            ) = emptySet<VaultPath>()
-
-            override suspend fun log(repoDir: File, limit: Int) = emptyList<GitCommit>()
-            override suspend fun markResolved(repoDir: File, path: VaultPath, deleted: Boolean) = Unit
-            override suspend fun abortMerge(repoDir: File) = Unit
-            override suspend fun setRemoteUrl(repoDir: File, remoteUrl: String?, defaultBranch: String) = Unit
-            override suspend fun clearStaleLocks(repoDir: File) = onClearStaleLocks(repoDir)
-            override suspend fun releaseLock(repoDir: File) = Unit
-        }
+        val fakeGit = FakeGitClient(
+            onCommit = onCommit,
+            onFetch = onFetch,
+            onClearStaleLocks = onClearStaleLocks,
+        )
         val coordinator = VaultSyncCoordinator(
             vaultRegistry = registry,
             credentialsStore = credentials,

@@ -33,8 +33,8 @@ class GitSyncWorker(
             return Result.success()
         }
 
-        val targetVaultIds = inputData.getStringArray(KEY_VAULT_IDS)
-            ?.filter { it.isNotBlank() }
+        val targetVaultIds = inputData.getNullableStringArray(KEY_VAULT_IDS)
+            ?.mapNotNull { it?.takeIf(String::isNotBlank) }
             ?.distinct()
             .orEmpty()
         val results = when {

@@ -22,7 +22,7 @@ interface GitClient {
 
     suspend fun commitAllIfDirty(
         repoDir: File,
-        message: String,
+        message: String? = null,
         author: GitAuthor = GitAuthor.DEFAULT,
     ): CommitResult
 

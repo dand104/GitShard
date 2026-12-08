@@ -78,12 +78,19 @@ data class GitStatusSnapshot(
     val repoState: GitRepoState,
     val changes: List<FileChange>,
     val conflictingPaths: Set<VaultPath>,
+    val aheadCount: Int = 0,
 ) {
     val isClean: Boolean
         get() = changes.isEmpty() && conflictingPaths.isEmpty()
 
     val hasConflicts: Boolean
         get() = conflictingPaths.isNotEmpty()
+
+    val hasUnpushedCommits: Boolean
+        get() = aheadCount > 0
+
+    val hasPendingSync: Boolean
+        get() = !isClean || aheadCount > 0 || repoState == GitRepoState.MERGING_RESOLVED
 }
 
 data class GitCommit(
