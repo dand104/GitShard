@@ -216,7 +216,7 @@ class EditorViewModel internal constructor(
     }
 
     fun commitTitleRename() {
-        if (!isLoaded || isDiscarded || _uiState.value.externalChange != null) return
+        if (!isLoaded || isDiscarded || isCleared || _uiState.value.externalChange != null) return
         val desiredTitle = titleFieldState.text.toString()
         viewModelScope.launch {
             saveMutex.withLock {
@@ -226,8 +226,8 @@ class EditorViewModel internal constructor(
     }
 
     fun flushSave() {
-        if (!isLoaded || isDiscarded) return
-        if (!isCleared && _uiState.value.externalChange != null) return
+        if (!isLoaded || isDiscarded || isCleared) return
+        if (_uiState.value.externalChange != null) return
         val snapshot = textFieldState.text.toString()
         val titleSnapshot = titleFieldState.text.toString()
         val needsBodySave = snapshot != lastSavedContent
@@ -633,9 +633,9 @@ class EditorViewModel internal constructor(
         }
     }
 
-    override fun onCleared() {
+    fun flushOnExit() {
+        if (!isLoaded || isDiscarded || isCleared) return
         isCleared = true
-        if (!isLoaded || isDiscarded) return
         val snapshot = textFieldState.text.toString()
         val titleSnapshot = titleFieldState.text.toString()
         clearedSnapshot = snapshot
@@ -650,8 +650,12 @@ class EditorViewModel internal constructor(
             return
         }
 
+        val needsBodySave = snapshot != lastSavedContent
+        val needsRename = shouldRenameFor(titleSnapshot) && _uiState.value.externalChange == null
+        if (!needsBodySave && !needsRename) return
+
         appScope.launch {
-            if (snapshot != lastSavedContent) {
+            if (needsBodySave) {
                 persistSnapshot(candidate = snapshot, forceOverwrite = false)
             }
             val finalTitle = clearedTitleSnapshot ?: titleSnapshot
@@ -659,6 +663,11 @@ class EditorViewModel internal constructor(
                 saveMutex.withLock { applyTitleRenameLocked(finalTitle) }
             }
         }
+    }
+
+    override fun onCleared() {
+        flushOnExit()
+        isCleared = true
     }
 
     private companion object {

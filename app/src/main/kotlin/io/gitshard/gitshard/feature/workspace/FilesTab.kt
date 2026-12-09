@@ -22,18 +22,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,48 +43,43 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.db.entity.NoteEntity
+import io.gitshard.gitshard.ui.components.DateFormatters
 import io.gitshard.gitshard.ui.components.GitShardIcons
-import io.gitshard.gitshard.ui.components.SwipeRevealRow
 import io.gitshard.gitshard.ui.components.groupedItemShape
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
 @Composable
 internal fun FilesTab(
-    state: WorkspaceUiState,
+    stateFlow: StateFlow<FilesTabUiState>,
     onRefresh: () -> Unit,
     onCreateFolder: () -> Unit,
     onOpenFolder: (String) -> Unit,
     onOpenNote: (NoteEntity) -> Unit,
     onToggleFavorite: (NoteEntity) -> Unit,
-    onRenameNote: (NoteEntity) -> Unit,
+    onRenameNote: (NoteEntity, String) -> Unit,
     onArchiveNote: (NoteEntity) -> Unit,
     onRestoreNote: (NoteEntity) -> Unit,
     onDeleteNote: (NoteEntity) -> Unit,
     onOpenAttachment: (AttachmentRow) -> Unit,
 ) {
+    val state by stateFlow.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
-    val pullState = rememberPullToRefreshState()
-    var revealedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var notePathForActions by rememberSaveable { mutableStateOf<String?>(null) }
+    var notePathToRename by rememberSaveable { mutableStateOf<String?>(null) }
+    var notePathToDelete by rememberSaveable { mutableStateOf<String?>(null) }
 
-    val scrollContext = "${state.activeVault?.id.orEmpty()}\u0000${state.currentFolder}"
+    val scrollContext = "${state.activeVaultId.orEmpty()}\u0000${state.currentFolder}"
     var lastScrollContext by rememberSaveable { mutableStateOf(scrollContext) }
 
     LaunchedEffect(scrollContext) {
         if (!state.isInitialized) return@LaunchedEffect
         if (lastScrollContext != scrollContext) {
             lastScrollContext = scrollContext
-            revealedKey = null
             listState.scrollToItem(0)
-        }
-    }
-
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && revealedKey != null) {
-            revealedKey = null
         }
     }
 
@@ -101,17 +91,9 @@ internal fun FilesTab(
         state.attachments.isEmpty() &&
         state.favoriteNotes.isEmpty()
 
-    PullToRefreshBox(
+    WorkspacePullToRefreshBox(
         isRefreshing = state.isPullRefreshing,
         onRefresh = onRefresh,
-        state = pullState,
-        indicator = {
-            PullToRefreshDefaults.LoadingIndicator(
-                state = pullState,
-                isRefreshing = state.isPullRefreshing,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-        },
         modifier = Modifier.fillMaxSize(),
     ) {
         when {
@@ -123,7 +105,7 @@ internal fun FilesTab(
                 Column(modifier = Modifier.fillMaxSize()) {
                     if (state.currentFolder.isNotEmpty()) {
                         FolderBreadcrumbs(
-                            rootName = state.activeVault?.name ?: "Vault",
+                            rootName = state.vaultName.ifEmpty { "Vault" },
                             currentFolder = state.currentFolder,
                             onCreateFolder = if (state.isInArchive) null else onCreateFolder,
                             onSelectFolder = onOpenFolder,
@@ -181,7 +163,7 @@ internal fun FilesTab(
                     if (state.currentFolder.isNotEmpty()) {
                         item(key = "breadcrumbs") {
                             FolderBreadcrumbs(
-                                rootName = state.activeVault?.name ?: "Vault",
+                                rootName = state.vaultName.ifEmpty { "Vault" },
                                 currentFolder = state.currentFolder,
                                 onCreateFolder = if (state.isInArchive) null else onCreateFolder,
                                 onSelectFolder = onOpenFolder,
@@ -197,29 +179,14 @@ internal fun FilesTab(
                             items = state.favoriteNotes,
                             key = { _, note -> "fav:${note.path}" },
                         ) { index, note ->
-                            val rowKey = "fav:${note.path}"
-                            SwipeableNoteRow(
+                            NoteRowSurface(
                                 note = note,
                                 shape = groupedItemShape(index, state.favoriteNotes.size),
-                                isFavorite = true,
-                                isInArchive = false,
-                                revealed = revealedKey == rowKey,
-                                onRevealedChange = { open -> revealedKey = if (open) rowKey else null },
+                                showFavoriteStar = true,
+                                showFolderSubtitle = false,
                                 onClick = { onOpenNote(note) },
-                                onToggleFavorite = {
-                                    revealedKey = null
-                                    onToggleFavorite(note)
-                                },
-                                onRename = {
-                                    revealedKey = null
-                                    onRenameNote(note)
-                                },
-                                onArchive = {
-                                    revealedKey = null
-                                    onArchiveNote(note)
-                                },
-                                onRestore = {},
-                                onDelete = {},
+                                onLongClick = { notePathForActions = note.path },
+                                onMoreClick = { notePathForActions = note.path },
                             )
                         }
                         item(key = "favorites_spacer") {
@@ -271,35 +238,14 @@ internal fun FilesTab(
                             items = state.notes,
                             key = { _, note -> "note:${note.path}" },
                         ) { index, note ->
-                            val rowKey = "note:${note.path}"
-                            SwipeableNoteRow(
+                            NoteRowSurface(
                                 note = note,
                                 shape = groupedItemShape(index, state.notes.size),
-                                isFavorite = note.path in state.favoritePaths,
-                                isInArchive = state.isInArchive,
-                                revealed = revealedKey == rowKey,
-                                onRevealedChange = { open -> revealedKey = if (open) rowKey else null },
+                                showFavoriteStar = !state.isInArchive && note.path in state.favoritePaths,
+                                showFolderSubtitle = false,
                                 onClick = { onOpenNote(note) },
-                                onToggleFavorite = {
-                                    revealedKey = null
-                                    onToggleFavorite(note)
-                                },
-                                onRename = {
-                                    revealedKey = null
-                                    onRenameNote(note)
-                                },
-                                onArchive = {
-                                    revealedKey = null
-                                    onArchiveNote(note)
-                                },
-                                onRestore = {
-                                    revealedKey = null
-                                    onRestoreNote(note)
-                                },
-                                onDelete = {
-                                    revealedKey = null
-                                    onDeleteNote(note)
-                                },
+                                onLongClick = { notePathForActions = note.path },
+                                onMoreClick = { notePathForActions = note.path },
                             )
                         }
                     }
@@ -325,6 +271,69 @@ internal fun FilesTab(
                 }
             }
         }
+    }
+
+    fun findNote(path: String?): NoteEntity? = path?.let { p ->
+        state.notes.firstOrNull { it.path == p }
+            ?: state.favoriteNotes.firstOrNull { it.path == p }
+    }
+
+    findNote(notePathForActions)?.let { note ->
+        NoteActionsSheet(
+            note = note,
+            isFavorite = note.path in state.favoritePaths,
+            isInArchive = state.isInArchive,
+            onDismiss = { notePathForActions = null },
+            onToggleFavorite = {
+                notePathForActions = null
+                onToggleFavorite(note)
+            },
+            onRename = {
+                notePathForActions = null
+                notePathToRename = note.path
+            },
+            onArchive = {
+                notePathForActions = null
+                onArchiveNote(note)
+            },
+            onRestore = {
+                notePathForActions = null
+                onRestoreNote(note)
+            },
+            onDelete = {
+                notePathForActions = null
+                notePathToDelete = note.path
+            },
+        )
+    }
+
+    notePathToRename?.let { path ->
+        val target = findNote(path)
+        NameInputDialog(
+            title = "Rename note",
+            initialValue = VaultPath.ofOrNull(path)?.nameWithoutExtension.orEmpty(),
+            placeholder = "Note name",
+            confirmLabel = "Rename",
+            confirmEnabled = target != null,
+            onDismiss = { notePathToRename = null },
+            onConfirm = { newName ->
+                target?.let {
+                    notePathToRename = null
+                    onRenameNote(it, newName)
+                }
+            },
+        )
+    }
+
+    findNote(notePathToDelete)?.let { target ->
+        DeleteNoteDialog(
+            noteTitle = target.title,
+            onDismiss = { notePathToDelete = null },
+            onConfirm = {
+                notePathToDelete = null
+                onDeleteNote(target)
+            },
+        )
     }
 }
 
@@ -376,7 +385,7 @@ private fun FolderBreadcrumbs(
     onSelectFolder: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val segments = remember(currentFolder) {
+    val segments = remember(rootName, currentFolder) {
         val parts = currentFolder.split('/').filter { it.isNotEmpty() }
         buildList(parts.size + 1) {
             add(rootName to "")
@@ -500,105 +509,6 @@ private fun FolderListRow(
 }
 
 @Composable
-private fun SwipeableNoteRow(
-    note: NoteEntity,
-    shape: Shape,
-    isFavorite: Boolean,
-    isInArchive: Boolean,
-    revealed: Boolean,
-    onRevealedChange: (Boolean) -> Unit,
-    onClick: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onRename: () -> Unit,
-    onArchive: () -> Unit,
-    onRestore: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val revealWidth = if (isInArchive) 124.dp else 178.dp
-
-    SwipeRevealRow(
-        expanded = revealed,
-        onExpandedChange = onRevealedChange,
-        revealWidth = revealWidth,
-        shape = shape,
-        actions = {
-            if (isInArchive) {
-                FilledTonalIconButton(
-                    onClick = onRestore,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(GitShardIcons.Unarchive, contentDescription = "Restore")
-                }
-                FilledTonalIconButton(
-                    onClick = onDelete,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(GitShardIcons.Delete, contentDescription = "Delete")
-                }
-            } else {
-                FilledTonalIconButton(
-                    onClick = onToggleFavorite,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = if (isFavorite) {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
-                        contentColor = if (isFavorite) {
-                            MaterialTheme.colorScheme.onTertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        },
-                    ),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        imageVector = if (isFavorite) GitShardIcons.Star else GitShardIcons.StarOutline,
-                        contentDescription = if (isFavorite) "Remove favorite" else "Favorite",
-                    )
-                }
-                FilledTonalIconButton(onClick = onRename, modifier = Modifier.size(48.dp)) {
-                    Icon(GitShardIcons.Edit, contentDescription = "Rename")
-                }
-                FilledTonalIconButton(
-                    onClick = onArchive,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    ),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(GitShardIcons.Archive, contentDescription = "Archive")
-                }
-            }
-        },
-    ) {
-        NoteRowSurface(
-            note = note,
-            shape = shape,
-            showFavoriteStar = isFavorite && !isInArchive,
-            showFolderSubtitle = false,
-            onClick = {
-                if (revealed) {
-                    onRevealedChange(false)
-                } else {
-                    onClick()
-                }
-            },
-            onLongClick = { onRevealedChange(!revealed) },
-        )
-    }
-}
-
-@Composable
 internal fun NoteRowSurface(
     note: NoteEntity,
     shape: Shape,
@@ -606,8 +516,9 @@ internal fun NoteRowSurface(
     showFolderSubtitle: Boolean,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    onMoreClick: (() -> Unit)? = null,
 ) {
-    val formattedDate = remember(note.lastModified) { formatShortDate(note.lastModified) }
+    val formattedDate = remember(note.lastModified) { DateFormatters.formatShortDate(note.lastModified) }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -620,10 +531,19 @@ internal fun NoteRowSurface(
                 onLongClick = onLongClick,
             ),
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = 18.dp,
+                    end = if (onMoreClick != null) 6.dp else 18.dp,
+                    top = 14.dp,
+                    bottom = 14.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                modifier = Modifier.weight(1f),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -672,6 +592,17 @@ internal fun NoteRowSurface(
                     )
                 }
             }
+            if (onMoreClick != null) {
+                IconButton(onClick = onMoreClick, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = GitShardIcons.MoreVert,
+                        contentDescription = "Note actions",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -726,21 +657,6 @@ private fun AttachmentListRow(
             )
         }
     }
-}
-
-@Volatile
-private var cachedShortDateFormatter: Pair<Locale, DateTimeFormatter>? = null
-
-internal fun formatShortDate(epochMillis: Long): String {
-    if (epochMillis <= 0L) return ""
-    val locale = Locale.getDefault()
-    val formatter = cachedShortDateFormatter
-        ?.takeIf { it.first == locale }
-        ?.second
-        ?: DateTimeFormatter.ofPattern("d MMM", locale).also {
-            cachedShortDateFormatter = locale to it
-        }
-    return formatter.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
 }
 
 private fun formatFileSize(bytes: Long): String = when {

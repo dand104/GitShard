@@ -35,16 +35,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.data.prefs.VaultConfig
 import io.gitshard.gitshard.data.sync.VaultSyncState
 import io.gitshard.gitshard.git.GitErrorKind
 import io.gitshard.gitshard.git.SyncResult
+import io.gitshard.gitshard.ui.components.DateFormatters
 import io.gitshard.gitshard.ui.components.GitShardIcons
 import io.gitshard.gitshard.ui.components.StatusBanner
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 @Composable
 internal fun NameInputDialog(
@@ -113,6 +111,75 @@ internal fun DeleteNoteDialog(
             }
         },
     )
+}
+
+@Composable
+internal fun NoteActionsSheet(
+    note: NoteEntity,
+    isFavorite: Boolean,
+    isInArchive: Boolean,
+    onDismiss: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onRename: () -> Unit,
+    onArchive: () -> Unit,
+    onRestore: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+        ) {
+            Text(
+                text = note.title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+            )
+            if (isInArchive) {
+                ListItem(
+                    leadingContent = { Icon(GitShardIcons.Unarchive, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onRestore),
+                ) { Text("Restore") }
+                ListItem(
+                    leadingContent = {
+                        Icon(
+                            imageVector = GitShardIcons.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onDelete),
+                ) { Text("Delete permanently", color = MaterialTheme.colorScheme.error) }
+            } else {
+                ListItem(
+                    leadingContent = {
+                        Icon(
+                            imageVector = if (isFavorite) GitShardIcons.Star else GitShardIcons.StarOutline,
+                            contentDescription = null,
+                        )
+                    },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onToggleFavorite),
+                ) { Text(if (isFavorite) "Remove from favorites" else "Add to favorites") }
+                ListItem(
+                    leadingContent = { Icon(GitShardIcons.Edit, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onRename),
+                ) { Text("Rename") }
+                ListItem(
+                    leadingContent = { Icon(GitShardIcons.Archive, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onArchive),
+                ) { Text("Archive") }
+            }
+        }
+    }
 }
 
 @Composable
@@ -185,7 +252,7 @@ internal fun SyncStatusSheet(
     onOpenHistory: () -> Unit,
 ) {
     val metaLine = remember(vault.defaultBranch, lastSyncedAtEpochMillis) {
-        val last = lastSyncedAtEpochMillis?.let { " • ${formatDateTime(it)}" }.orEmpty()
+        val last = lastSyncedAtEpochMillis?.let { " • ${DateFormatters.formatDateTime(it)}" }.orEmpty()
         "${vault.defaultBranch}$last"
     }
 
@@ -216,7 +283,7 @@ internal fun SyncStatusSheet(
                 is VaultSyncState.Failed -> {
                     StatusBanner(
                         message = syncState.message,
-                        subtitle = formatDateTime(syncState.atEpochMillis),
+                        subtitle = DateFormatters.formatDateTime(syncState.atEpochMillis),
                     )
                     if (syncState.errorKind == GitErrorKind.LOCK) {
                         Button(
@@ -312,19 +379,4 @@ internal fun CommitMessageDialog(
         onDismiss = onDismiss,
         onConfirm = onConfirm,
     )
-}
-
-@Volatile
-private var cachedDateTimeFormatter: Pair<Locale, DateTimeFormatter>? = null
-
-private fun formatDateTime(epochMillis: Long): String {
-    if (epochMillis <= 0L) return ""
-    val locale = Locale.getDefault()
-    val formatter = cachedDateTimeFormatter
-        ?.takeIf { it.first == locale }
-        ?.second
-        ?: DateTimeFormatter.ofPattern("d MMM, HH:mm", locale).also {
-            cachedDateTimeFormatter = locale to it
-        }
-    return formatter.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
 }

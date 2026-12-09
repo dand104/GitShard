@@ -185,6 +185,23 @@ class NoteServiceTest {
         assertEquals("# Plan\n", service.readNote("v1", original))
     }
 
+    @Test
+    fun `renameNoteByTitle enforces same validation rules as rename dialog`() = runTest {
+        val vaultDir = tempFolder.newFolder("vault-rename-validation")
+        val service = createService(vaultDir)
+        val original = VaultPath.of("Inbox/Draft.md")
+        service.saveNote("v1", original, "# Draft\n")
+
+        assertTrue(runCatching { service.renameNoteByTitle("v1", original, "Bad:Name") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { service.renameNoteByTitle("v1", original, ".hidden") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { service.renameNoteByTitle("v1", original, "Sub/Path") }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { service.createFolder("v1", "Bad:Folder") }.exceptionOrNull() is IllegalArgumentException)
+
+        val renamed = service.renameNoteByTitle("v1", original, "  Final Plan.MD  ")
+        assertEquals(VaultPath.of("Inbox/Final Plan.md"), renamed)
+        assertEquals("# Draft\n", service.readNote("v1", renamed))
+    }
+
     private suspend fun TestScope.createService(
         vaultDir: File,
         lockManager: VaultLockManager = VaultLockManager(),

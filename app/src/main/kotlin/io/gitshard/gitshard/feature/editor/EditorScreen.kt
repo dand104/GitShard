@@ -69,6 +69,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -82,10 +83,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.gitshard.gitshard.ui.components.GitShardIcons
+import kotlinx.coroutines.launch
 
 @Composable
 fun EditorScreen(
     viewModel: EditorViewModel,
+    isActive: Boolean = true,
+    onNoteStateChanged: (path: String, isNew: Boolean) -> Unit = { _, _ -> },
     onBack: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -95,7 +99,12 @@ fun EditorScreen(
     val titleFocusRequester = remember { FocusRequester() }
     val bodyFocusRequester = remember { FocusRequester() }
     var titleWasFocused by remember { mutableStateOf(false) }
-    val showTopBarTitle by remember { derivedStateOf { editorScrollState.value > 72 } }
+    var initialFocusApplied by rememberSaveable { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val topBarTitleThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
+    val showTopBarTitle by remember(topBarTitleThresholdPx) {
+        derivedStateOf { editorScrollState.value > topBarTitleThresholdPx }
+    }
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -104,7 +113,6 @@ fun EditorScreen(
         titleWasFocused = false
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        viewModel.flushSave()
         onBack()
     }
 
@@ -116,15 +124,28 @@ fun EditorScreen(
         onDispose {
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
-            viewModel.flushSave()
+        }
+    }
+
+    LaunchedEffect(isActive) {
+        if (!isActive) {
+            titleWasFocused = false
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
         }
     }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
-                EditorEvent.ReloadedFromSync -> snackbarHostState.showSnackbar("Updated from remote")
-                is EditorEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                EditorEvent.ReloadedFromSync -> launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar("Updated from remote")
+                }
+                is EditorEvent.ShowMessage -> launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(event.message)
+                }
                 EditorEvent.Close -> onBack()
             }
         }
@@ -137,281 +158,288 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(state.isLoading, state.isNewNote, state.loadError) {
-        if (!state.isLoading && state.isNewNote && state.loadError == null) {
+    LaunchedEffect(state.notePath.value, state.isNewNote) {
+        onNoteStateChanged(state.notePath.value, state.isNewNote)
+    }
+
+    LaunchedEffect(state.isLoading, state.isNewNote, state.loadError, isActive) {
+        if (isActive && !initialFocusApplied && !state.isLoading && state.isNewNote && state.loadError == null) {
+            initialFocusApplied = true
             titleFocusRequester.requestFocus()
         }
     }
 
     Scaffold(
-                containerColor = MaterialTheme.colorScheme.surface,
-                contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
-                snackbarHost = {
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier
-                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                            .padding(bottom = 76.dp),
-                    )
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                    .padding(bottom = 76.dp),
+            )
+        },
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = navigateBack) {
+                        Icon(GitShardIcons.ArrowBack, contentDescription = "Back")
+                    }
                 },
-                topBar = {
-                    TopAppBar(
-                        navigationIcon = {
-                            IconButton(onClick = navigateBack) {
-                                Icon(GitShardIcons.ArrowBack, contentDescription = "Back")
-                            }
-                        },
-                        title = {
-                            Column {
-                                if (showTopBarTitle) {
-                                    Text(
-                                        text = state.displayTitle,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                if (state.folderSubtitle.isNotEmpty()) {
-                                    Text(
-                                        text = state.folderSubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        },
-                        actions = {
-                            SaveStateLabel(
-                                saveState = state.saveState,
-                                hasExternalConflict = state.externalChange != null,
-                                onRetry = viewModel::retrySave,
-                                modifier = Modifier.padding(end = 4.dp),
-                            )
-                            if (state.isSyncing) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(end = 4.dp)
-                                        .size(40.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    LoadingIndicator(modifier = Modifier.size(22.dp))
-                                }
-                            } else {
-                                IconButton(
-                                    onClick = viewModel::syncNow,
-                                    enabled = !state.isLoading && state.loadError == null && state.externalChange == null,
-                                ) {
-                                    Icon(GitShardIcons.Sync, contentDescription = "Sync now")
-                                }
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                        ),
-                    )
-                },
-            ) { innerPadding ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-                ) {
-                    when {
-                        state.isLoading -> {
-                            LoadingIndicator(modifier = Modifier.align(Alignment.Center))
-                        }
-
-                        state.loadError != null -> {
+                title = {
+                    Column {
+                        if (showTopBarTitle) {
                             Text(
-                                text = state.loadError.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(24.dp),
+                                text = state.displayTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        if (state.folderSubtitle.isNotEmpty()) {
+                            Text(
+                                text = state.folderSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    SaveStateLabel(
+                        saveState = state.saveState,
+                        hasExternalConflict = state.externalChange != null,
+                        onRetry = viewModel::retrySave,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                    if (state.isSyncing) {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .size(40.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LoadingIndicator(modifier = Modifier.size(22.dp))
+                        }
+                    } else {
+                        IconButton(
+                            onClick = viewModel::syncNow,
+                            enabled = !state.isLoading && state.loadError == null && state.externalChange == null,
+                        ) {
+                            Icon(GitShardIcons.Sync, contentDescription = "Sync now")
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+        ) {
+            when {
+                state.isLoading -> {
+                    LoadingIndicator(modifier = Modifier.align(Alignment.Center))
+                }
 
-                        else -> {
-                            Column(modifier = Modifier.fillMaxSize()) {
-                                AnimatedVisibility(
-                                    visible = state.externalChange != null,
-                                    enter = fadeIn() + expandVertically(),
-                                    exit = fadeOut() + shrinkVertically(),
-                                ) {
-                                    state.externalChange?.let { change ->
-                                        ExternalChangeBanner(
-                                            change = change,
-                                            onCompare = { showCompareDialog = true },
-                                            onReload = viewModel::resolveUseDiskVersion,
-                                            onKeepLocal = viewModel::resolveKeepLocalVersion,
-                                            onDiscard = viewModel::discardAndClose,
-                                            modifier = Modifier.padding(
-                                                horizontal = 16.dp,
-                                                vertical = 8.dp,
-                                            ),
-                                        )
-                                    }
-                                }
+                state.loadError != null -> {
+                    Text(
+                        text = state.loadError.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(24.dp),
+                    )
+                }
 
-                                val fontSize = state.fontSizeSp.sp
-                                val titleStyle = MaterialTheme.typography.headlineSmall.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                val textStyle = TextStyle(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontSize = fontSize,
-                                    lineHeight = (state.fontSizeSp * 1.55f).sp,
-                                    fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f)
-                                        .verticalScroll(editorScrollState)
-                                        .padding(
-                                            start = 20.dp,
-                                            end = 20.dp,
-                                            top = 4.dp,
-                                            bottom = 96.dp,
-                                        ),
-                                ) {
-                                    BasicTextField(
-                                        state = viewModel.titleFieldState,
-                                        textStyle = titleStyle,
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        lineLimits = TextFieldLineLimits.SingleLine,
-                                        keyboardOptions = KeyboardOptions(
-                                            capitalization = KeyboardCapitalization.Sentences,
-                                            imeAction = ImeAction.Next,
-                                        ),
-                                        onKeyboardAction = {
-                                            viewModel.commitTitleRename()
-                                            bodyFocusRequester.requestFocus()
-                                        },
-                                        decorator = { innerTextField ->
-                                            Box(modifier = Modifier.fillMaxWidth()) {
-                                                if (viewModel.titleFieldState.text.isEmpty()) {
-                                                    Text(
-                                                        text = "Title",
-                                                        style = titleStyle.copy(
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                                        ),
-                                                    )
-                                                }
-                                                innerTextField()
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .focusRequester(titleFocusRequester)
-                                            .onFocusChanged { focusState ->
-                                                if (focusState.isFocused) {
-                                                    titleWasFocused = true
-                                                } else if (titleWasFocused) {
-                                                    titleWasFocused = false
-                                                    viewModel.commitTitleRename()
-                                                }
-                                            },
+                else -> {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        AnimatedVisibility(
+                            visible = state.externalChange != null,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically(),
+                        ) {
+                            state.externalChange?.let { change ->
+                                ExternalChangeBanner(
+                                    change = change,
+                                    onCompare = { showCompareDialog = true },
+                                    onReload = viewModel::resolveUseDiskVersion,
+                                    onKeepLocal = viewModel::resolveKeepLocalVersion,
+                                    onDiscard = viewModel::discardAndClose,
+                                    modifier = Modifier.padding(
+                                        horizontal = 16.dp,
+                                        vertical = 8.dp,
                                     )
-
-                                    Spacer(modifier = Modifier.height(14.dp))
-
-                                    BasicTextField(
-                                        state = viewModel.textFieldState,
-                                        textStyle = textStyle,
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        lineLimits = TextFieldLineLimits.MultiLine(),
-                                        decorator = { innerTextField ->
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .defaultMinSize(minHeight = 360.dp),
-                                            ) {
-                                                if (viewModel.textFieldState.text.isEmpty()) {
-                                                    Text(
-                                                        text = "Start writing…",
-                                                        style = textStyle.copy(
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                        ),
-                                                    )
-                                                }
-                                                innerTextField()
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .focusRequester(bodyFocusRequester),
-                                    )
-                                }
+                                )
                             }
+                        }
 
-                            val undoState = viewModel.textFieldState.undoState
-                            HorizontalFloatingToolbar(
-                                expanded = true,
-                                colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+                        val fontSize = state.fontSizeSp.sp
+                        val titleStyle = MaterialTheme.typography.headlineSmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        val textStyle = TextStyle(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = fontSize,
+                            lineHeight = (state.fontSizeSp * 1.55f).sp,
+                            fontFamily = if (state.monospace) FontFamily.Monospace else FontFamily.Default,
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(editorScrollState, enabled = isActive)
+                                .padding(
+                                    start = 20.dp,
+                                    end = 20.dp,
+                                    top = 4.dp,
+                                    bottom = 96.dp,
+                                ),
+                        ) {
+                            BasicTextField(
+                                state = viewModel.titleFieldState,
+                                enabled = isActive,
+                                textStyle = titleStyle,
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                lineLimits = TextFieldLineLimits.SingleLine,
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.Sentences,
+                                    imeAction = ImeAction.Next,
+                                ),
+                                onKeyboardAction = {
+                                    viewModel.commitTitleRename()
+                                    bodyFocusRequester.requestFocus()
+                                },
+                                decorator = { innerTextField ->
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        if (viewModel.titleFieldState.text.isEmpty()) {
+                                            Text(
+                                                text = "Title",
+                                                style = titleStyle.copy(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                ),
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    .fillMaxWidth()
+                                    .focusRequester(titleFocusRequester)
+                                    .onFocusChanged { focusState ->
+                                        if (focusState.isFocused) {
+                                            titleWasFocused = true
+                                        } else if (titleWasFocused) {
+                                            titleWasFocused = false
+                                            viewModel.commitTitleRename()
+                                        }
+                                    },
+                            )
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            BasicTextField(
+                                state = viewModel.textFieldState,
+                                enabled = isActive,
+                                textStyle = textStyle,
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                lineLimits = TextFieldLineLimits.MultiLine(),
+                                decorator = { innerTextField ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .defaultMinSize(minHeight = 360.dp),
+                                    ) {
+                                        if (viewModel.textFieldState.text.isEmpty()) {
+                                            Text(
+                                                text = "Start writing…",
+                                                style = textStyle.copy(
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                ),
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(bodyFocusRequester),
+                            )
+                        }
+                    }
+
+                    val undoState = viewModel.textFieldState.undoState
+                    HorizontalFloatingToolbar(
+                        expanded = true,
+                        colors = FloatingToolbarDefaults.standardFloatingToolbarColors(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    ) {
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                            IconButton(
+                                onClick = { undoState.undo() },
+                                enabled = undoState.canUndo,
                             ) {
-                                Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                                    IconButton(
-                                        onClick = { undoState.undo() },
-                                        enabled = undoState.canUndo,
-                                    ) {
-                                        Icon(GitShardIcons.Undo, contentDescription = "Undo")
-                                    }
-                                    IconButton(
-                                        onClick = { undoState.redo() },
-                                        enabled = undoState.canRedo,
-                                    ) {
-                                        Icon(GitShardIcons.Redo, contentDescription = "Redo")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            MarkdownEditActions.toggleLinePrefix(viewModel.textFieldState, "## ")
-                                        },
-                                    ) {
-                                        Icon(GitShardIcons.Heading, contentDescription = "Heading")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            MarkdownEditActions.toggleLinePrefix(viewModel.textFieldState, "- [ ] ")
-                                        },
-                                    ) {
-                                        Icon(GitShardIcons.CheckBox, contentDescription = "Task")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            MarkdownEditActions.wrapSelection(viewModel.textFieldState, "**")
-                                        },
-                                    ) {
-                                        Icon(GitShardIcons.FormatBold, contentDescription = "Bold")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            MarkdownEditActions.wrapSelection(viewModel.textFieldState, "[[", "]]")
-                                        },
-                                    ) {
-                                        Icon(GitShardIcons.Link, contentDescription = "Wikilink")
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            MarkdownEditActions.wrapSelection(viewModel.textFieldState, "`")
-                                        },
-                                    ) {
-                                        Icon(GitShardIcons.Code, contentDescription = "Inline code")
-                                    }
-                                }
+                                Icon(GitShardIcons.Undo, contentDescription = "Undo")
+                            }
+                            IconButton(
+                                onClick = { undoState.redo() },
+                                enabled = undoState.canRedo,
+                            ) {
+                                Icon(GitShardIcons.Redo, contentDescription = "Redo")
+                            }
+                            IconButton(
+                                onClick = {
+                                    MarkdownEditActions.toggleLinePrefix(viewModel.textFieldState, "## ")
+                                },
+                            ) {
+                                Icon(GitShardIcons.Heading, contentDescription = "Heading")
+                            }
+                            IconButton(
+                                onClick = {
+                                    MarkdownEditActions.toggleLinePrefix(viewModel.textFieldState, "- [ ] ")
+                                },
+                            ) {
+                                Icon(GitShardIcons.CheckBox, contentDescription = "Task")
+                            }
+                            IconButton(
+                                onClick = {
+                                    MarkdownEditActions.wrapSelection(viewModel.textFieldState, "**")
+                                },
+                            ) {
+                                Icon(GitShardIcons.FormatBold, contentDescription = "Bold")
+                            }
+                            IconButton(
+                                onClick = {
+                                    MarkdownEditActions.wrapSelection(viewModel.textFieldState, "[[", "]]")
+                                },
+                            ) {
+                                Icon(GitShardIcons.Link, contentDescription = "Wikilink")
+                            }
+                            IconButton(
+                                onClick = {
+                                    MarkdownEditActions.wrapSelection(viewModel.textFieldState, "`")
+                                },
+                            ) {
+                                Icon(GitShardIcons.Code, contentDescription = "Inline code")
                             }
                         }
                     }
                 }
             }
+        }
+    }
 
     if (showCompareDialog && modifiedConflict != null) {
         ExternalConflictCompareDialog(

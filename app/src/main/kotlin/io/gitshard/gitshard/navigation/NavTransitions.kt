@@ -2,7 +2,6 @@ package io.gitshard.gitshard.navigation
 
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -15,44 +14,28 @@ import androidx.compose.ui.unit.IntOffset
 object NavTransitions {
 
     fun forward(): ContentTransform {
-        val spatialOffset = spring(
-            dampingRatio = 0.86f,
-            stiffness = 750f,
-            visibilityThreshold = IntOffset(4, 4),
-        )
-        val spatialScale = spring(
-            dampingRatio = 0.9f,
-            stiffness = 750f,
-            visibilityThreshold = 0.005f,
-        )
+        val spatialOffset = tween<IntOffset>(durationMillis = 200, easing = FastOutSlowInEasing)
+        val spatialScale = tween<Float>(durationMillis = 200, easing = FastOutSlowInEasing)
 
         return ContentTransform(
-            targetContentEnter = slideInHorizontally(spatialOffset) { it / 4 } + fadeIn(tween(150)),
+            targetContentEnter = slideInHorizontally(spatialOffset) { it / 4 } + fadeIn(tween(140)),
             initialContentExit = slideOutHorizontally(spatialOffset) { -it / 10 } +
                 scaleOut(spatialScale, targetScale = 0.95f) +
-                fadeOut(tween(110)),
+                fadeOut(tween(100)),
             targetContentZIndex = 1f,
             sizeTransform = null,
         )
     }
 
     fun pop(): ContentTransform {
-        val spatialOffset = spring(
-            dampingRatio = 0.92f,
-            stiffness = 900f,
-            visibilityThreshold = IntOffset(4, 4),
-        )
-        val spatialScale = spring(
-            dampingRatio = 0.95f,
-            stiffness = 900f,
-            visibilityThreshold = 0.005f,
-        )
+        val spatialOffset = tween<IntOffset>(durationMillis = 150, easing = FastOutSlowInEasing)
+        val spatialScale = tween<Float>(durationMillis = 150, easing = FastOutSlowInEasing)
 
         return ContentTransform(
             targetContentEnter = slideInHorizontally(spatialOffset) { -it / 10 } +
                 scaleIn(spatialScale, initialScale = 0.95f) +
-                fadeIn(tween(140)),
-            initialContentExit = slideOutHorizontally(spatialOffset) { it / 4 } + fadeOut(tween(120)),
+                fadeIn(tween(120)),
+            initialContentExit = slideOutHorizontally(spatialOffset) { it / 4 } + fadeOut(tween(90)),
             targetContentZIndex = -1f,
             sizeTransform = null,
         )

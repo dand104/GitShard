@@ -269,6 +269,17 @@ class VaultDatabaseAndIndexerTest {
 
         val suggested = db.noteDao().suggestNotes("v1", "100%_").first().map { it.path }
         assertEquals(listOf("100%_done.md"), suggested)
+
+        noteService.saveNote("v1", VaultPath.of("Archive/Old.md"), "# Old #archived-only\n- [ ] Old task\n")
+        noteService.saveNote("v1", VaultPath.of("ArchiveNotes/Keep.md"), "# Keep #active-tag\n- [ ] Active task\n")
+
+        val nonArchiveTags = db.graphDao().observeTagCounts("v1", excludePrefix = NoteService.ARCHIVE_FOLDER)
+            .first()
+            .map { it.tag }
+            .toSet()
+        assertFalse("archived-only" in nonArchiveTags)
+        assertTrue("active-tag" in nonArchiveTags)
+        assertEquals(4, db.taskDao().observeOpenTaskCount("v1", excludePrefix = NoteService.ARCHIVE_FOLDER).first())
     }
 
     @Test

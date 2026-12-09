@@ -72,22 +72,24 @@ interface GraphDao {
         SELECT tag, COUNT(*) AS noteCount
         FROM note_tags
         WHERE vaultId = :vaultId
+          AND (:excludePrefix IS NULL OR (notePath != :excludePrefix AND SUBSTR(notePath, 1, LENGTH(:excludePrefix) + 1) != :excludePrefix || '/'))
         GROUP BY tag
         ORDER BY noteCount DESC, tag ASC
         """,
     )
-    fun observeTagCounts(vaultId: String): Flow<List<TagCount>>
+    fun observeTagCounts(vaultId: String, excludePrefix: String? = null): Flow<List<TagCount>>
 
     @Query(
         """
         SELECT DISTINCT n.* FROM notes n
         INNER JOIN note_tags t ON n.vaultId = t.vaultId AND n.path = t.notePath
         WHERE n.vaultId = :vaultId
+          AND (:excludePrefix IS NULL OR (n.path != :excludePrefix AND SUBSTR(n.path, 1, LENGTH(:excludePrefix) + 1) != :excludePrefix || '/'))
           AND (t.tag = :tag OR (LENGTH(t.tag) > LENGTH(:tag) AND SUBSTR(t.tag, 1, LENGTH(:tag) + 1) = :tag || '/'))
         ORDER BY n.lastModified DESC
         """,
     )
-    fun observeNotesByTag(vaultId: String, tag: String): Flow<List<NoteEntity>>
+    fun observeNotesByTag(vaultId: String, tag: String, excludePrefix: String? = null): Flow<List<NoteEntity>>
 
     @Query("SELECT * FROM note_links WHERE vaultId = :vaultId")
     suspend fun getAllLinks(vaultId: String): List<NoteLinkEntity>

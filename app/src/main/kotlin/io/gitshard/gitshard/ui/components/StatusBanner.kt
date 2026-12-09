@@ -17,26 +17,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-enum class StatusBannerTone {
-    ERROR,
-    WARNING,
-    INFO,
-}
-
 @Composable
 fun StatusBanner(
     message: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     actionLabel: String? = null,
-    tone: StatusBannerTone = StatusBannerTone.ERROR,
     onClick: (() -> Unit)? = null,
 ) {
-    val (containerColor, contentColor) = when (tone) {
-        StatusBannerTone.ERROR -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-        StatusBannerTone.WARNING -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
-        StatusBannerTone.INFO -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-    }
+    val containerColor = MaterialTheme.colorScheme.errorContainer
+    val contentColor = MaterialTheme.colorScheme.onErrorContainer
     val shape = RoundedCornerShape(16.dp)
     val inner: @Composable () -> Unit = {
         Row(

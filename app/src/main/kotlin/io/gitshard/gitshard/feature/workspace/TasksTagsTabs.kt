@@ -28,10 +28,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
-import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,37 +37,28 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.gitshard.gitshard.data.db.dao.TagCount
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.gitshard.gitshard.data.db.dao.TaskItem
 import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.ui.components.GitShardIcons
 import io.gitshard.gitshard.ui.components.groupedItemShape
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 internal fun TasksTab(
-    tasks: List<TaskItem>,
-    openCount: Int,
-    showCompleted: Boolean,
+    stateFlow: StateFlow<TasksTabUiState>,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     onToggleShowCompleted: (Boolean) -> Unit,
     onToggleTask: (TaskItem) -> Unit,
     onOpenNote: (TaskItem) -> Unit,
 ) {
-    val pullState = rememberPullToRefreshState()
+    val state by stateFlow.collectAsStateWithLifecycle()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    PullToRefreshBox(
+    WorkspacePullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefresh,
-        state = pullState,
-        indicator = {
-            PullToRefreshDefaults.LoadingIndicator(
-                state = pullState,
-                isRefreshing = isRefreshing,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-        },
         modifier = Modifier.fillMaxSize(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -80,17 +69,17 @@ internal fun TasksTab(
                 horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
             ) {
                 ToggleButton(
-                    checked = !showCompleted,
+                    checked = !state.showCompleted,
                     onCheckedChange = { if (it) onToggleShowCompleted(false) },
                     shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 46.dp),
                 ) {
-                    Text(if (openCount > 0) "Open ($openCount)" else "Open")
+                    Text(if (state.openCount > 0) "Open (${state.openCount})" else "Open")
                 }
                 ToggleButton(
-                    checked = showCompleted,
+                    checked = state.showCompleted,
                     onCheckedChange = { if (it) onToggleShowCompleted(true) },
                     shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
                     modifier = Modifier
@@ -101,7 +90,7 @@ internal fun TasksTab(
                 }
             }
 
-            if (tasks.isEmpty()) {
+            if (state.tasks.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -117,7 +106,7 @@ internal fun TasksTab(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = if (showCompleted) "No tasks" else "No open tasks",
+                            text = if (state.showCompleted) "No tasks" else "No open tasks",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -137,12 +126,12 @@ internal fun TasksTab(
                         .weight(1f),
                 ) {
                     itemsIndexed(
-                        items = tasks,
+                        items = state.tasks,
                         key = { _, task -> "task:${task.id}" },
                     ) { index, task ->
                         TaskRow(
                             task = task,
-                            shape = groupedItemShape(index, tasks.size),
+                            shape = groupedItemShape(index, state.tasks.size),
                             onToggle = { onToggleTask(task) },
                             onClick = { onOpenNote(task) },
                         )
@@ -211,30 +200,21 @@ private fun TaskRow(
 
 @Composable
 internal fun TagsTab(
-    tags: List<TagCount>,
-    selectedTag: String?,
-    notes: List<NoteEntity>,
+    stateFlow: StateFlow<TagsTabUiState>,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     onSelectTag: (String?) -> Unit,
     onOpenNote: (NoteEntity) -> Unit,
 ) {
-    val pullState = rememberPullToRefreshState()
+    val state by stateFlow.collectAsStateWithLifecycle()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    PullToRefreshBox(
+    WorkspacePullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefresh,
-        state = pullState,
-        indicator = {
-            PullToRefreshDefaults.LoadingIndicator(
-                state = pullState,
-                isRefreshing = isRefreshing,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-        },
         modifier = Modifier.fillMaxSize(),
     ) {
+        val selectedTag = state.selectedTag
         if (selectedTag != null) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
@@ -267,12 +247,12 @@ internal fun TagsTab(
                         .weight(1f),
                 ) {
                     itemsIndexed(
-                        items = notes,
+                        items = state.notesForSelectedTag,
                         key = { _, note -> "tagnote:${note.path}" },
                     ) { index, note ->
                         NoteRowSurface(
                             note = note,
-                            shape = groupedItemShape(index, notes.size),
+                            shape = groupedItemShape(index, state.notesForSelectedTag.size),
                             showFavoriteStar = false,
                             showFolderSubtitle = true,
                             onClick = { onOpenNote(note) },
@@ -280,7 +260,7 @@ internal fun TagsTab(
                     }
                 }
             }
-        } else if (tags.isEmpty()) {
+        } else if (state.tags.isEmpty()) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -312,13 +292,13 @@ internal fun TagsTab(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 itemsIndexed(
-                    items = tags,
+                    items = state.tags,
                     key = { _, tag -> "tag:${tag.tag}" },
                 ) { index, tagCount ->
                     Surface(
                         onClick = { onSelectTag(tagCount.tag) },
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        shape = groupedItemShape(index, tags.size),
+                        shape = groupedItemShape(index, state.tags.size),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(

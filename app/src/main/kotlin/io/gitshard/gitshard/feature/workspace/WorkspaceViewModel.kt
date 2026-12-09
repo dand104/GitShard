@@ -28,6 +28,7 @@ import io.gitshard.gitshard.data.sync.VaultSyncState
 import io.gitshard.gitshard.git.SyncResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filter
@@ -78,32 +80,49 @@ data class SearchUiState(
     val results: List<NoteEntity> = emptyList(),
 )
 
-data class WorkspaceUiState(
+data class WorkspaceHeaderState(
     val isInitialized: Boolean = false,
     val vaults: List<VaultConfig> = emptyList(),
     val activeVault: VaultConfig? = null,
+    val currentFolder: String = "",
+    val selectedTag: String? = null,
+    val openTaskCount: Int = 0,
+    val isIndexing: Boolean = false,
+    val isPullRefreshing: Boolean = false,
+    val syncState: VaultSyncState = VaultSyncState.Idle,
+    val lastSyncedAtEpochMillis: Long? = null,
+    val hasPendingChanges: Boolean = false,
+)
+
+data class FilesTabUiState(
+    val isInitialized: Boolean = false,
+    val activeVaultId: String? = null,
+    val vaultName: String = "",
     val currentFolder: String = "",
     val folders: List<FolderRow> = emptyList(),
     val favoriteNotes: List<NoteEntity> = emptyList(),
     val favoritePaths: Set<String> = emptySet(),
     val notes: List<NoteEntity> = emptyList(),
     val attachments: List<AttachmentRow> = emptyList(),
-    val tasks: List<TaskItem> = emptyList(),
-    val openTaskCount: Int = 0,
-    val showCompletedTasks: Boolean = false,
-    val tags: List<TagCount> = emptyList(),
-    val selectedTag: String? = null,
-    val notesForSelectedTag: List<NoteEntity> = emptyList(),
     val totalNoteCount: Int = 0,
     val isIndexing: Boolean = false,
     val isPullRefreshing: Boolean = false,
-    val syncState: VaultSyncState = VaultSyncState.Idle,
-    val lastSyncedAtEpochMillis: Long? = null,
-    val hasPendingChanges: Boolean = false,
 ) {
     val isInArchive: Boolean
         get() = NoteService.isArchivedPath(currentFolder)
 }
+
+data class TasksTabUiState(
+    val tasks: List<TaskItem> = emptyList(),
+    val openCount: Int = 0,
+    val showCompleted: Boolean = false,
+)
+
+data class TagsTabUiState(
+    val tags: List<TagCount> = emptyList(),
+    val selectedTag: String? = null,
+    val notesForSelectedTag: List<NoteEntity> = emptyList(),
+)
 
 sealed interface WorkspaceEvent {
     data class OpenNote(val vaultId: String, val notePath: String, val isNew: Boolean = false) : WorkspaceEvent
@@ -111,22 +130,84 @@ sealed interface WorkspaceEvent {
     data class NoteArchived(val vaultId: String, val archivedPath: VaultPath) : WorkspaceEvent
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
+internal interface WorkspaceDataSource {
+    fun observeNotesInFolder(vaultId: String, folderPath: String): Flow<List<NoteEntity>>
+    fun observeFolderNoteCounts(vaultId: String): Flow<List<FolderNoteCount>>
+    fun observeNotesByPaths(vaultId: String, paths: List<String>): Flow<List<NoteEntity>>
+    fun searchNotesFts(vaultId: String, ftsQuery: String, tag: String?): Flow<List<NoteEntity>>
+    fun filterNotesByTag(vaultId: String, tag: String?): Flow<List<NoteEntity>>
+    fun observeTasks(vaultId: String, includeCompleted: Boolean): Flow<List<TaskItem>>
+    fun observeOpenTaskCount(vaultId: String): Flow<Int>
+    fun observeTagCounts(vaultId: String): Flow<List<TagCount>>
+    fun observeNotesByTag(vaultId: String, tag: String): Flow<List<NoteEntity>>
+    suspend fun listDirectEntries(vaultRoot: File, folderPath: String): VaultDirectEntries
+    suspend fun readShowUnsupportedFiles(vaultRoot: File): Boolean
+    suspend fun readBookmarkedPaths(vaultRoot: File): Set<String>
+    val vaultMutations: Flow<VaultMutation>
+    suspend fun syncVaultIndex(vaultId: String, vaultRoot: File)
+}
+
+private class DefaultWorkspaceDataSource(
+    private val noteDao: NoteDao,
+    private val taskDao: TaskDao,
+    private val graphDao: GraphDao,
+    private val storage: VaultStorage,
+    private val noteConfigStore: NoteConfigStore,
+    private val lockManager: VaultLockManager,
+    private val indexer: VaultIndexer,
+) : WorkspaceDataSource {
+    override fun observeNotesInFolder(vaultId: String, folderPath: String): Flow<List<NoteEntity>> =
+        noteDao.observeNotesInFolder(vaultId, folderPath)
+
+    override fun observeFolderNoteCounts(vaultId: String): Flow<List<FolderNoteCount>> =
+        noteDao.observeFolderNoteCounts(vaultId)
+
+    override fun observeNotesByPaths(vaultId: String, paths: List<String>): Flow<List<NoteEntity>> =
+        noteDao.observeNotesByPaths(vaultId, paths)
+
+    override fun searchNotesFts(vaultId: String, ftsQuery: String, tag: String?): Flow<List<NoteEntity>> =
+        noteDao.searchFts(vaultId, ftsQuery, tag = tag)
+
+    override fun filterNotesByTag(vaultId: String, tag: String?): Flow<List<NoteEntity>> =
+        noteDao.filterNotes(vaultId, tag = tag)
+
+    override fun observeTasks(vaultId: String, includeCompleted: Boolean): Flow<List<TaskItem>> =
+        taskDao.observeTasks(
+            vaultId = vaultId,
+            includeCompleted = includeCompleted,
+            excludePrefix = NoteService.ARCHIVE_FOLDER,
+        )
+
+    override fun observeOpenTaskCount(vaultId: String): Flow<Int> =
+        taskDao.observeOpenTaskCount(vaultId, excludePrefix = NoteService.ARCHIVE_FOLDER)
+
+    override fun observeTagCounts(vaultId: String): Flow<List<TagCount>> =
+        graphDao.observeTagCounts(vaultId, excludePrefix = NoteService.ARCHIVE_FOLDER)
+
+    override fun observeNotesByTag(vaultId: String, tag: String): Flow<List<NoteEntity>> =
+        graphDao.observeNotesByTag(vaultId, tag, excludePrefix = NoteService.ARCHIVE_FOLDER)
+
+    override suspend fun listDirectEntries(vaultRoot: File, folderPath: String): VaultDirectEntries =
+        storage.listDirectEntries(vaultRoot, folderPath)
+
+    override suspend fun readShowUnsupportedFiles(vaultRoot: File): Boolean =
+        noteConfigStore.readAppConfig(vaultRoot).showUnsupportedFiles
+
+    override suspend fun readBookmarkedPaths(vaultRoot: File): Set<String> =
+        noteConfigStore.readBookmarkedPaths(vaultRoot)
+
+    override val vaultMutations: Flow<VaultMutation>
+        get() = lockManager.mutations
+
+    override suspend fun syncVaultIndex(vaultId: String, vaultRoot: File) {
+        indexer.syncWithDisk(vaultId, vaultRoot)
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class WorkspaceViewModel internal constructor(
     private val vaultRegistry: VaultRegistryStore,
-    private val observeNotesInFolder: (vaultId: String, folderPath: String) -> Flow<List<NoteEntity>>,
-    private val observeFolderNoteCounts: (vaultId: String) -> Flow<List<FolderNoteCount>>,
-    private val observeNotesByPaths: (vaultId: String, paths: List<String>) -> Flow<List<NoteEntity>>,
-    private val searchNotesFts: (vaultId: String, ftsQuery: String, tag: String?) -> Flow<List<NoteEntity>>,
-    private val filterNotesByTag: (vaultId: String, tag: String?) -> Flow<List<NoteEntity>>,
-    private val observeTasks: (vaultId: String, includeCompleted: Boolean) -> Flow<List<TaskItem>>,
-    private val observeTagCounts: (vaultId: String) -> Flow<List<TagCount>>,
-    private val observeNotesByTag: (vaultId: String, tag: String) -> Flow<List<NoteEntity>>,
-    private val listDirectEntries: suspend (vaultRoot: File, folderPath: String) -> VaultDirectEntries,
-    private val readShowUnsupportedFiles: suspend (vaultRoot: File) -> Boolean,
-    private val readBookmarkedPaths: suspend (vaultRoot: File) -> Set<String>,
-    private val vaultMutations: Flow<VaultMutation>,
-    private val syncVaultIndex: suspend (vaultId: String, vaultRoot: File) -> Unit,
+    private val dataSource: WorkspaceDataSource,
     private val noteService: NoteService,
     private val syncCoordinator: VaultSyncCoordinator,
     private val dispatchers: AppDispatchers = AppDispatchers(),
@@ -146,19 +227,15 @@ class WorkspaceViewModel internal constructor(
         dispatchers: AppDispatchers = AppDispatchers(),
     ) : this(
         vaultRegistry = vaultRegistry,
-        observeNotesInFolder = noteDao::observeNotesInFolder,
-        observeFolderNoteCounts = noteDao::observeFolderNoteCounts,
-        observeNotesByPaths = noteDao::observeNotesByPaths,
-        searchNotesFts = { id, q, tag -> noteDao.searchFts(id, q, tag = tag) },
-        filterNotesByTag = { id, tag -> noteDao.filterNotes(id, tag = tag) },
-        observeTasks = { id, includeCompleted -> taskDao.observeTasks(id, includeCompleted = includeCompleted) },
-        observeTagCounts = graphDao::observeTagCounts,
-        observeNotesByTag = graphDao::observeNotesByTag,
-        listDirectEntries = storage::listDirectEntries,
-        readShowUnsupportedFiles = { root -> noteConfigStore.readAppConfig(root).showUnsupportedFiles },
-        readBookmarkedPaths = noteConfigStore::readBookmarkedPaths,
-        vaultMutations = lockManager.mutations,
-        syncVaultIndex = { id, root -> indexer.syncWithDisk(id, root) },
+        dataSource = DefaultWorkspaceDataSource(
+            noteDao = noteDao,
+            taskDao = taskDao,
+            graphDao = graphDao,
+            storage = storage,
+            noteConfigStore = noteConfigStore,
+            lockManager = lockManager,
+            indexer = indexer,
+        ),
         noteService = noteService,
         syncCoordinator = syncCoordinator,
         dispatchers = dispatchers,
@@ -180,18 +257,6 @@ class WorkspaceViewModel internal constructor(
         val attachments: List<AttachmentRow>,
         val favoritePaths: Set<String>,
         val totalNoteCount: Int,
-    )
-
-    private data class TasksSnapshot(
-        val tasks: List<TaskItem> = emptyList(),
-        val openCount: Int = 0,
-        val showCompleted: Boolean = false,
-    )
-
-    private data class TagsSnapshot(
-        val tags: List<TagCount> = emptyList(),
-        val selectedTag: String? = null,
-        val notes: List<NoteEntity> = emptyList(),
     )
 
     private data class SyncOverview(
@@ -219,7 +284,7 @@ class WorkspaceViewModel internal constructor(
         if (vault == null) {
             flowOf(null to emptyList())
         } else {
-            observeFolderNoteCounts(vault.id)
+            dataSource.observeFolderNoteCounts(vault.id)
                 .distinctUntilChanged()
                 .map { vault.id to it }
         }
@@ -233,7 +298,7 @@ class WorkspaceViewModel internal constructor(
             if (vault == null) {
                 flowOf(Triple(null, "", emptyList()))
             } else {
-                observeNotesInFolder(vault.id, folder)
+                dataSource.observeNotesInFolder(vault.id, folder)
                     .distinctUntilChanged()
                     .map { Triple(vault.id, folder, it) }
             }
@@ -259,15 +324,15 @@ class WorkspaceViewModel internal constructor(
         } else {
             val triggers = merge(
                 flowOf(Unit),
-                vaultMutations
+                dataSource.vaultMutations
                     .filter { it.vaultId == vault.id && it.kind != VaultMutationKind.CONTENT }
                     .map { },
                 syncCoordinator.externalChanges.filter { it.vaultId == vault.id }.map { },
             )
             triggers.mapLatest {
-                val entries = listDirectEntries(vault.rootDir, folder)
-                val showUnsupported = readShowUnsupportedFiles(vault.rootDir)
-                val bookmarks = readBookmarkedPaths(vault.rootDir)
+                val entries = dataSource.listDirectEntries(vault.rootDir, folder)
+                val showUnsupported = dataSource.readShowUnsupportedFiles(vault.rootDir)
+                val bookmarks = dataSource.readBookmarkedPaths(vault.rootDir)
                 DiskSnapshot(
                     vaultId = vault.id,
                     folder = folder,
@@ -325,44 +390,12 @@ class WorkspaceViewModel internal constructor(
             if (vaultId == null || activePaths.isEmpty()) {
                 flowOf(emptyList())
             } else {
-                observeNotesByPaths(vaultId, activePaths)
+                dataSource.observeNotesByPaths(vaultId, activePaths)
             }
         }
 
-    private val tasksSnapshotFlow = combine(activeVaultByIdFlow, showCompletedTasks) { vault, includeCompleted ->
-        vault to includeCompleted
-    }.flatMapLatest { (vault, includeCompleted) ->
-        if (vault == null) {
-            flowOf(TasksSnapshot(showCompleted = includeCompleted))
-        } else {
-            observeTasks(vault.id, includeCompleted).map { allTasks ->
-                val active = allTasks.filterNot { NoteService.isArchivedPath(it.notePath) }
-                TasksSnapshot(
-                    tasks = active,
-                    openCount = active.count { !it.isCompleted },
-                    showCompleted = includeCompleted,
-                )
-            }
-        }
-    }
-
-    private val tagsSnapshotFlow = combine(activeVaultByIdFlow, selectedTag) { vault, tag ->
-        vault to tag
-    }.flatMapLatest { (vault, tag) ->
-        if (vault == null) {
-            flowOf(TagsSnapshot())
-        } else {
-            val tagNotesFlow = if (tag == null) {
-                flowOf(emptyList())
-            } else {
-                observeNotesByTag(vault.id, tag).map { list ->
-                    list.filterNot { NoteService.isArchivedPath(it.path) }
-                }
-            }
-            combine(observeTagCounts(vault.id), tagNotesFlow) { counts, notes ->
-                TagsSnapshot(tags = counts, selectedTag = tag, notes = notes)
-            }
-        }
+    private val openTaskCountFlow = activeVaultByIdFlow.flatMapLatest { vault ->
+        if (vault == null) flowOf(0) else dataSource.observeOpenTaskCount(vault.id).distinctUntilChanged()
     }
 
     private val syncOverviewFlow = combine(
@@ -382,41 +415,21 @@ class WorkspaceViewModel internal constructor(
         SyncOverview(state, lastSyncedAt, hasPending, pulling)
     }
 
-    private val filesAndFavoritesFlow = combine(listingFlow, favoriteNotesFlow) { listing, favorites ->
-        listing to favorites
-    }
-
-    private val tabsContentFlow = combine(tasksSnapshotFlow, tagsSnapshotFlow, isIndexing) { tasks, tags, indexing ->
-        Triple(tasks, tags, indexing)
-    }
-
-    val uiState: StateFlow<WorkspaceUiState> = combine(
+    val headerState: StateFlow<WorkspaceHeaderState> = combine(
         vaultRegistry.state,
-        filesAndFavoritesFlow,
-        tabsContentFlow,
+        combine(currentFolder, selectedTag, openTaskCountFlow, isIndexing) { folder, tag, openTasks, indexing ->
+            HeaderNavMeta(folder, tag, openTasks, indexing)
+        },
         syncOverviewFlow,
-    ) { registry, (snapshot, favorites), (tasksSnap, tagsSnap, indexing), syncOverview ->
-        val activeVaultId = registry.activeVault?.id
-        val isListingPending = activeVaultId != null && snapshot.vaultId != activeVaultId
-        val matched = snapshot.takeIf { !isListingPending }
-        WorkspaceUiState(
+    ) { registry, navMeta, syncOverview ->
+        WorkspaceHeaderState(
             isInitialized = true,
             vaults = registry.vaults,
             activeVault = registry.activeVault,
-            currentFolder = matched?.folder.orEmpty(),
-            folders = matched?.folders.orEmpty(),
-            favoriteNotes = if (isListingPending) emptyList() else favorites,
-            favoritePaths = matched?.favoritePaths.orEmpty(),
-            notes = matched?.notes.orEmpty(),
-            attachments = matched?.attachments.orEmpty(),
-            tasks = tasksSnap.tasks,
-            openTaskCount = tasksSnap.openCount,
-            showCompletedTasks = tasksSnap.showCompleted,
-            tags = tagsSnap.tags,
-            selectedTag = tagsSnap.selectedTag,
-            notesForSelectedTag = tagsSnap.notes,
-            totalNoteCount = matched?.totalNoteCount ?: 0,
-            isIndexing = indexing || isListingPending,
+            currentFolder = navMeta.folder,
+            selectedTag = navMeta.selectedTag,
+            openTaskCount = navMeta.openTaskCount,
+            isIndexing = navMeta.isIndexing,
             isPullRefreshing = syncOverview.isPullRefreshing,
             syncState = syncOverview.state,
             lastSyncedAtEpochMillis = syncOverview.lastSyncedAtEpochMillis,
@@ -425,12 +438,87 @@ class WorkspaceViewModel internal constructor(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = WorkspaceUiState(),
+        initialValue = WorkspaceHeaderState(),
+    )
+
+    val filesState: StateFlow<FilesTabUiState> = combine(
+        activeVaultFlow,
+        listingFlow,
+        favoriteNotesFlow,
+        isIndexing,
+        isPullRefreshing,
+    ) { activeVault, snapshot, favorites, indexing, pulling ->
+        val activeVaultId = activeVault?.id
+        val isListingPending = activeVaultId != null && snapshot.vaultId != activeVaultId
+        val matched = snapshot.takeIf { !isListingPending }
+        FilesTabUiState(
+            isInitialized = true,
+            activeVaultId = activeVaultId,
+            vaultName = activeVault?.name.orEmpty(),
+            currentFolder = matched?.folder.orEmpty(),
+            folders = matched?.folders.orEmpty(),
+            favoriteNotes = if (isListingPending) emptyList() else favorites,
+            favoritePaths = matched?.favoritePaths.orEmpty(),
+            notes = matched?.notes.orEmpty(),
+            attachments = matched?.attachments.orEmpty(),
+            totalNoteCount = matched?.totalNoteCount ?: 0,
+            isIndexing = indexing || isListingPending,
+            isPullRefreshing = pulling,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = FilesTabUiState(),
+    )
+
+    val tasksState: StateFlow<TasksTabUiState> = combine(
+        activeVaultByIdFlow,
+        showCompletedTasks,
+    ) { vault, includeCompleted ->
+        vault to includeCompleted
+    }.flatMapLatest { (vault, includeCompleted) ->
+        if (vault == null) {
+            flowOf(TasksTabUiState(showCompleted = includeCompleted))
+        } else {
+            dataSource.observeTasks(vault.id, includeCompleted).map { tasks ->
+                TasksTabUiState(
+                    tasks = tasks,
+                    openCount = tasks.count { !it.isCompleted },
+                    showCompleted = includeCompleted,
+                )
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = TasksTabUiState(),
+    )
+
+    val tagsState: StateFlow<TagsTabUiState> = combine(
+        activeVaultByIdFlow,
+        selectedTag,
+    ) { vault, tag ->
+        vault to tag
+    }.flatMapLatest { (vault, tag) ->
+        if (vault == null) {
+            flowOf(TagsTabUiState())
+        } else {
+            val tagNotesFlow = if (tag == null) flowOf(emptyList()) else dataSource.observeNotesByTag(vault.id, tag)
+            combine(dataSource.observeTagCounts(vault.id), tagNotesFlow) { counts, notes ->
+                TagsTabUiState(tags = counts, selectedTag = tag, notesForSelectedTag = notes)
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = TagsTabUiState(),
     )
 
     val searchUiState: StateFlow<SearchUiState> = combine(
         activeVaultByIdFlow,
-        searchQuery,
+        searchQuery
+            .debounce { if (it.isBlank()) 0L else SEARCH_DEBOUNCE_MILLIS }
+            .distinctUntilChanged(),
         searchTag,
     ) { vault, query, tag ->
         Triple(vault, query, tag)
@@ -440,8 +528,8 @@ class WorkspaceViewModel internal constructor(
         } else {
             val fts = FtsQueryBuilder.buildPrefixQuery(query)
             val hitsFlow = when {
-                fts != null -> searchNotesFts(vault.id, fts, tag)
-                tag != null -> filterNotesByTag(vault.id, tag)
+                fts != null -> dataSource.searchNotesFts(vault.id, fts, tag)
+                tag != null -> dataSource.filterNotesByTag(vault.id, tag)
                 else -> flowOf(emptyList())
             }
             hitsFlow.map { results ->
@@ -487,7 +575,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun createQuickNote() {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         val folder = currentFolder.value
             .takeUnless(NoteService::isArchivedPath)
             ?.let(VaultPath::ofOrNull)
@@ -508,7 +596,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun createFolder(name: String) {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         val parent = VaultPath.ofOrNull(currentFolder.value)
         viewModelScope.launch {
             try {
@@ -523,7 +611,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun openDailyNote() {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         viewModelScope.launch {
             try {
                 val result = noteService.openOrCreateDailyNote(vault.id)
@@ -537,7 +625,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun renameNote(note: NoteEntity, newName: String) {
-        val targetPath = resolveRenameTarget(note.folderPath, newName)
+        val targetPath = NoteService.resolveRenameTarget(note.folderPath, newName)
         if (targetPath == null) {
             _events.trySend(WorkspaceEvent.ShowMessage("Invalid file name"))
             return
@@ -644,7 +732,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun pullToSync() {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         if (isPullRefreshing.value) return
         viewModelScope.launch {
             isPullRefreshing.value = true
@@ -657,14 +745,14 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun syncNow() {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         viewModelScope.launch {
             handleSyncResult(syncCoordinator.sync(vault.id), explicitMessage = false)
         }
     }
 
     fun syncWithMessage(commitMessage: String) {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         val cleaned = commitMessage.trim()
         if (cleaned.isEmpty()) {
             _events.trySend(WorkspaceEvent.ShowMessage("Enter a commit message"))
@@ -676,7 +764,7 @@ class WorkspaceViewModel internal constructor(
     }
 
     fun clearLockAndSync() {
-        val vault = uiState.value.activeVault ?: return
+        val vault = headerState.value.activeVault ?: return
         viewModelScope.launch {
             handleSyncResult(syncCoordinator.clearStaleLockAndSync(vault.id), explicitMessage = false)
         }
@@ -700,7 +788,7 @@ class WorkspaceViewModel internal constructor(
     private suspend fun reindexActiveVault(vault: VaultConfig) {
         isIndexing.value = true
         try {
-            syncVaultIndex(vault.id, vault.rootDir)
+            dataSource.syncVaultIndex(vault.id, vault.rootDir)
             diskRefreshTick.update { it + 1 }
         } catch (e: CancellationException) {
             throw e
@@ -710,9 +798,18 @@ class WorkspaceViewModel internal constructor(
             isIndexing.value = false
         }
     }
-}
 
-private val ILLEGAL_RENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
+    private data class HeaderNavMeta(
+        val folder: String,
+        val selectedTag: String?,
+        val openTaskCount: Int,
+        val isIndexing: Boolean,
+    )
+
+    private companion object {
+        const val SEARCH_DEBOUNCE_MILLIS = 200L
+    }
+}
 
 private val SUPPORTED_ATTACHMENT_EXTENSIONS = setOf(
     "canvas", "base", "pdf",
@@ -720,18 +817,6 @@ private val SUPPORTED_ATTACHMENT_EXTENSIONS = setOf(
     "mp3", "wav", "m4a", "ogg", "flac", "3gp",
     "mp4", "webm", "mov", "mkv", "ogv",
 )
-
-internal fun resolveRenameTarget(folderPath: String, rawNewName: String): VaultPath? {
-    val trimmed = rawNewName.trim()
-    val withoutExt = if (trimmed.endsWith(".md", ignoreCase = true)) trimmed.dropLast(3) else trimmed
-    val cleaned = withoutExt.trim()
-    if (cleaned.isEmpty() || cleaned.startsWith('.') || ILLEGAL_RENAME_CHARS.containsMatchIn(cleaned)) {
-        return null
-    }
-    val rawPath = if (folderPath.isEmpty()) "$cleaned.md" else "$folderPath/$cleaned.md"
-    val candidate = VaultPath.ofOrNull(rawPath) ?: return null
-    return candidate.takeUnless { it.isHidden }
-}
 
 internal fun buildFolderRows(
     folderCounts: List<FolderNoteCount>,

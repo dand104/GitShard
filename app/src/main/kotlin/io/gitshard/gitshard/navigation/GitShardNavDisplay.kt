@@ -1,7 +1,17 @@
 package io.gitshard.gitshard.navigation
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.entryProvider
@@ -27,6 +37,9 @@ fun GitShardNavDisplay(
     NavDisplay(
         backStack = backStack,
         onBack = { navigator.pop() },
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface),
         entryDecorators = listOf(
             rememberSaveableStateHolderNavEntryDecorator(),
             rememberViewModelStoreNavEntryDecorator(),
@@ -75,11 +88,30 @@ fun GitShardNavDisplay(
             }
 
             entry<Route.Editor> { key ->
+                var persistedPath by rememberSaveable(key.vaultId, key.notePath) {
+                    mutableStateOf(key.notePath)
+                }
+                var persistedIsNew by rememberSaveable(key.vaultId, key.notePath) {
+                    mutableStateOf(key.isNew)
+                }
                 val vm = viewModel(key = "${key.vaultId}:${key.notePath}") {
-                    appContainer.editorViewModel(key.vaultId, key.notePath, isNewNote = key.isNew)
+                    appContainer.editorViewModel(key.vaultId, persistedPath, isNewNote = persistedIsNew)
+                }
+                val isInBackStack by remember(backStack, key) {
+                    derivedStateOf { key in backStack }
+                }
+                LaunchedEffect(isInBackStack) {
+                    if (!isInBackStack) {
+                        vm.flushOnExit()
+                    }
                 }
                 EditorScreen(
                     viewModel = vm,
+                    isActive = isInBackStack,
+                    onNoteStateChanged = { path, isNew ->
+                        persistedPath = path
+                        persistedIsNew = isNew
+                    },
                     onBack = { navigator.pop() },
                 )
             }

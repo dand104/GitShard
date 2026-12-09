@@ -1,6 +1,7 @@
 package io.gitshard.gitshard.feature.workspace
 
 import io.gitshard.gitshard.core.VaultPath
+import io.gitshard.gitshard.data.NoteService
 import io.gitshard.gitshard.data.VaultFileEntry
 import io.gitshard.gitshard.data.db.dao.FolderNoteCount
 import org.junit.Assert.assertEquals
@@ -87,16 +88,16 @@ class FolderListingTest {
 
     @Test
     fun `validates rename targets against hidden names illegal chars and case-insensitive md suffix`() {
-        assertEquals(VaultPath.of("Plan.md"), resolveRenameTarget("", "Plan"))
-        assertEquals(VaultPath.of("Plan.md"), resolveRenameTarget("", "  Plan.MD  "))
-        assertEquals(VaultPath.of("Work/Spec.md"), resolveRenameTarget("Work", "Spec.md"))
+        assertEquals(VaultPath.of("Plan.md"), NoteService.resolveRenameTarget("", "Plan"))
+        assertEquals(VaultPath.of("Plan.md"), NoteService.resolveRenameTarget("", "  Plan.MD  "))
+        assertEquals(VaultPath.of("Work/Spec.md"), NoteService.resolveRenameTarget("Work", "Spec.md"))
 
-        assertNull(resolveRenameTarget("", ""))
-        assertNull(resolveRenameTarget("", "   .md"))
-        assertNull(resolveRenameTarget("", ".hidden"))
-        assertNull(resolveRenameTarget("", ".."))
-        assertNull(resolveRenameTarget("Work", "Sub/Name"))
-        assertNull(resolveRenameTarget("Work", "Bad:Name"))
-        assertNull(resolveRenameTarget("Work", "What?"))
+        assertNull(NoteService.resolveRenameTarget("", ""))
+        assertNull(NoteService.resolveRenameTarget("", "   .md"))
+        assertNull(NoteService.resolveRenameTarget("", ".hidden"))
+        assertNull(NoteService.resolveRenameTarget("", ".."))
+        assertNull(NoteService.resolveRenameTarget("Work", "Sub/Name"))
+        assertNull(NoteService.resolveRenameTarget("Work", "Bad:Name"))
+        assertNull(NoteService.resolveRenameTarget("Work", "What?"))
     }
 }

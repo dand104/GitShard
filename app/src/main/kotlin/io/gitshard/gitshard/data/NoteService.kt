@@ -11,6 +11,7 @@ import io.gitshard.gitshard.data.prefs.VaultRegistryStore
 import io.gitshard.gitshard.markdown.TaskLineMutator
 import io.gitshard.gitshard.markdown.TaskMutationResult
 import io.gitshard.gitshard.markdown.TemplateExpander
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.time.Clock
 import java.time.LocalDate
@@ -210,10 +211,8 @@ class NoteService internal constructor(
         lockManager.withWorkTreeLock(vaultId) {
             val vault = requireVault(vaultId)
             storage.rename(vault.rootDir, from, to)
-            runCatching {
-                config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { bookmarks ->
-                    if (from.value in bookmarks) (bookmarks - from.value) + to.value else bookmarks
-                }
+            updateBookmarksBestEffortLocked(vaultId, vault.rootDir) { bookmarks ->
+                if (from.value in bookmarks) (bookmarks - from.value) + to.value else bookmarks
             }
             lockManager.markMutated(vaultId)
             reindexPaths(vaultId, vault.rootDir, listOf(from, to))
@@ -226,11 +225,8 @@ class NoteService internal constructor(
         from: VaultPath,
         newTitle: String,
     ): VaultPath {
-        val trimmed = newTitle.trim()
-        val withoutExt = if (trimmed.endsWith(".md", ignoreCase = true)) trimmed.dropLast(3) else trimmed
-        val cleaned = withoutExt.replace(ILLEGAL_FILENAME_CHARS, " ").replace(MULTI_SPACE, " ").trim('.', ' ')
-        require(cleaned.isNotEmpty() && !cleaned.startsWith('.')) { "Invalid note name" }
-        val target = from.parent?.resolve("$cleaned.md") ?: VaultPath.of("$cleaned.md")
+        val target = resolveRenameTarget(from.folderPath, newTitle)
+            ?: throw IllegalArgumentException("Invalid note name")
         if (target == from) return from
         renameNote(vaultId, from, target)
         return target
@@ -248,9 +244,7 @@ class NoteService internal constructor(
                 ?: VaultPath.of(ARCHIVE_FOLDER)
             val target = allocateUniqueMarkdownPath(vault.rootDir, archiveParent, path.nameWithoutExtension)
             storage.rename(vault.rootDir, path, target)
-            runCatching {
-                config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { it - path.value }
-            }
+            updateBookmarksBestEffortLocked(vaultId, vault.rootDir) { it - path.value }
             lockManager.markMutated(vaultId)
             reindexPaths(vaultId, vault.rootDir, listOf(path, target))
             target
@@ -302,7 +296,7 @@ class NoteService internal constructor(
         name: String,
         parentFolder: VaultPath? = null,
     ): VaultPath {
-        val safeName = sanitizeFolderName(name)
+        val safeName = validateFolderName(name)
             ?: throw IllegalArgumentException("Invalid folder name")
         val folderPath = parentFolder?.resolve(safeName) ?: VaultPath.of(safeName)
         lockManager.withWorkTreeLock(vaultId) {
@@ -321,9 +315,7 @@ class NoteService internal constructor(
             val vault = requireVault(vaultId)
             val removed = storage.delete(vault.rootDir, path)
             if (removed) {
-                runCatching {
-                    config.updateBookmarkedPathsLocked(vaultId, vault.rootDir) { it - path.value }
-                }
+                updateBookmarksBestEffortLocked(vaultId, vault.rootDir) { it - path.value }
                 if (isArchivedPath(path.value)) {
                     storage.pruneEmptyDirectories(vault.rootDir, path.parent, VaultPath.of(ARCHIVE_FOLDER))
                 }
@@ -380,6 +372,20 @@ class NoteService internal constructor(
             onVaultMutated(vaultId)
         }
         return result
+    }
+
+    private suspend fun updateBookmarksBestEffortLocked(
+        vaultId: String,
+        vaultRoot: File,
+        transform: (Set<String>) -> Set<String>,
+    ) {
+        try {
+            config.updateBookmarkedPathsLocked(vaultId, vaultRoot, transform)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            //
+        }
     }
 
     private suspend fun saveNoteLocked(
@@ -474,32 +480,20 @@ class NoteService internal constructor(
                 if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") {
                     null
                 } else {
-                    trimmed
-                        .replace(ILLEGAL_FILENAME_CHARS, " ")
-                        .replace(MULTI_SPACE, " ")
-                        .trim('.', ' ')
-                        .takeIf { it.isNotEmpty() }
+                    sanitizeSegment(trimmed).takeIf { it.isNotEmpty() }
                 }
             }
 
     private fun sanitizeFileName(rawTitle: String): String {
         val trimmed = rawTitle.trim()
         val withoutExt = if (trimmed.endsWith(".md", ignoreCase = true)) trimmed.dropLast(3) else trimmed
-        val cleaned = withoutExt
-            .replace(ILLEGAL_FILENAME_CHARS, " ")
-            .replace(MULTI_SPACE, " ")
-            .trim('.', ' ')
-        return cleaned.ifEmpty { "Untitled" }
+        return sanitizeSegment(withoutExt).ifEmpty { "Untitled" }
     }
 
-    private fun sanitizeFolderName(rawName: String): String? {
-        val cleaned = rawName.trim()
-            .replace(ILLEGAL_FILENAME_CHARS, " ")
-            .replace(MULTI_SPACE, " ")
-            .trim('.', ' ')
-        if (cleaned.isEmpty() || cleaned.startsWith('.')) return null
-        return cleaned
-    }
+    private fun sanitizeSegment(raw: String): String = raw
+        .replace(ILLEGAL_FILENAME_CHARS, " ")
+        .replace(MULTI_SPACE, " ")
+        .trim('.', ' ')
 
     private suspend fun requireVault(vaultId: String): VaultConfig =
         vaultRegistry.getVault(vaultId)
@@ -510,6 +504,25 @@ class NoteService internal constructor(
 
         fun isArchivedPath(path: String): Boolean =
             path == ARCHIVE_FOLDER || path.startsWith("$ARCHIVE_FOLDER/")
+
+        fun resolveRenameTarget(folderPath: String, rawNewName: String): VaultPath? {
+            val trimmed = rawNewName.trim()
+            val withoutExt = if (trimmed.endsWith(".md", ignoreCase = true)) trimmed.dropLast(3) else trimmed
+            val cleaned = validateEntryName(withoutExt) ?: return null
+            val rawPath = if (folderPath.isEmpty()) "$cleaned.md" else "$folderPath/$cleaned.md"
+            val candidate = VaultPath.ofOrNull(rawPath) ?: return null
+            return candidate.takeUnless { it.isHidden }
+        }
+
+        fun validateFolderName(rawName: String): String? = validateEntryName(rawName)
+
+        private fun validateEntryName(raw: String): String? {
+            val cleaned = raw.trim()
+            if (cleaned.isEmpty() || cleaned.startsWith('.') || ILLEGAL_FILENAME_CHARS.containsMatchIn(cleaned)) {
+                return null
+            }
+            return cleaned
+        }
 
         private val ILLEGAL_FILENAME_CHARS = Regex("""[/\\:*?"<>|\r\n\t]""")
         private val MULTI_SPACE = Regex("""\s+""")

@@ -31,6 +31,7 @@ interface TaskDao {
         FROM note_tasks t
         INNER JOIN notes n ON t.vaultId = n.vaultId AND t.notePath = n.path
         WHERE t.vaultId = :vaultId
+          AND (:excludePrefix IS NULL OR (t.notePath != :excludePrefix AND SUBSTR(t.notePath, 1, LENGTH(:excludePrefix) + 1) != :excludePrefix || '/'))
           AND (:includeCompleted = 1 OR t.isCompleted = 0)
           AND (:dueOnOrBefore IS NULL OR (t.dueDate IS NOT NULL AND t.dueDate <= :dueOnOrBefore))
           AND (:tag IS NULL
@@ -48,6 +49,7 @@ interface TaskDao {
         includeCompleted: Boolean = true,
         dueOnOrBefore: String? = null,
         tag: String? = null,
+        excludePrefix: String? = null,
     ): Flow<List<TaskItem>>
 
     @Query(
@@ -59,6 +61,13 @@ interface TaskDao {
     )
     fun observeTasksForNote(vaultId: String, notePath: String): Flow<List<NoteTaskEntity>>
 
-    @Query("SELECT COUNT(*) FROM note_tasks WHERE vaultId = :vaultId AND isCompleted = 0")
-    fun observeOpenTaskCount(vaultId: String): Flow<Int>
+    @Query(
+        """
+        SELECT COUNT(*) FROM note_tasks
+        WHERE vaultId = :vaultId
+          AND isCompleted = 0
+          AND (:excludePrefix IS NULL OR (notePath != :excludePrefix AND SUBSTR(notePath, 1, LENGTH(:excludePrefix) + 1) != :excludePrefix || '/'))
+        """,
+    )
+    fun observeOpenTaskCount(vaultId: String, excludePrefix: String? = null): Flow<Int>
 }

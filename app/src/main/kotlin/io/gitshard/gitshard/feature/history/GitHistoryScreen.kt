@@ -40,11 +40,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.gitshard.gitshard.git.GitCommit
+import io.gitshard.gitshard.ui.components.DateFormatters
 import io.gitshard.gitshard.ui.components.GitShardIcons
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 @Composable
 fun GitHistoryScreen(
@@ -178,7 +175,7 @@ private fun CommitRow(
     onClick: () -> Unit,
 ) {
     val formattedDate = remember(commit.timestampEpochSeconds) {
-        formatCommitDate(commit.timestampEpochSeconds)
+        DateFormatters.formatDateTimeSeconds(commit.timestampEpochSeconds)
     }
     val hasExtendedMessage = commit.fullMessage.trim() != commit.shortMessage.trim()
 
@@ -246,19 +243,4 @@ private fun CommitRow(
             }
         }
     }
-}
-
-@Volatile
-private var cachedCommitFormatter: Pair<Locale, DateTimeFormatter>? = null
-
-private fun formatCommitDate(epochSeconds: Long): String {
-    if (epochSeconds <= 0L) return ""
-    val locale = Locale.getDefault()
-    val formatter = cachedCommitFormatter
-        ?.takeIf { it.first == locale }
-        ?.second
-        ?: DateTimeFormatter.ofPattern("d MMM, HH:mm", locale).also {
-            cachedCommitFormatter = locale to it
-        }
-    return formatter.format(Instant.ofEpochSecond(epochSeconds).atZone(ZoneId.systemDefault()))
 }

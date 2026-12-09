@@ -9,6 +9,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -44,6 +45,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,8 +85,7 @@ fun WorkspaceScreen(
     onOpenSettings: (vaultId: String?) -> Unit,
     onOpenHistory: (vaultId: String) -> Unit,
 ) {
-    val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val searchState by viewModel.searchUiState.collectAsStateWithLifecycle()
+    val state by viewModel.headerState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val pagerState = rememberPagerState(pageCount = { WorkspaceTab.entries.size })
     val scope = rememberCoroutineScope()
@@ -92,18 +95,6 @@ fun WorkspaceScreen(
     var showVaultSheet by rememberSaveable { mutableStateOf(false) }
     var showSyncStatusSheet by rememberSaveable { mutableStateOf(false) }
     var showCommitDialog by rememberSaveable { mutableStateOf(false) }
-    var notePathToRename by rememberSaveable { mutableStateOf<String?>(null) }
-    var notePathToDelete by rememberSaveable { mutableStateOf<String?>(null) }
-
-    val noteToRename = remember(notePathToRename, state.notes, state.favoriteNotes) {
-        notePathToRename?.let { path ->
-            state.notes.firstOrNull { it.path == path }
-                ?: state.favoriteNotes.firstOrNull { it.path == path }
-        }
-    }
-    val noteToDelete = remember(notePathToDelete, state.notes) {
-        notePathToDelete?.let { path -> state.notes.firstOrNull { it.path == path } }
-    }
 
     val currentTab = WorkspaceTab.entries[pagerState.currentPage]
 
@@ -128,8 +119,12 @@ fun WorkspaceScreen(
         viewModel.events.collect { event ->
             when (event) {
                 is WorkspaceEvent.OpenNote -> onOpenNote(event.vaultId, event.notePath, event.isNew)
-                is WorkspaceEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
-                is WorkspaceEvent.NoteArchived -> {
+                is WorkspaceEvent.ShowMessage -> launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showSnackbar(event.message)
+                }
+                is WorkspaceEvent.NoteArchived -> launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
                     val result = snackbarHostState.showSnackbar(
                         message = "Moved to Archive",
                         actionLabel = "Undo",
@@ -239,25 +234,23 @@ fun WorkspaceScreen(
                     ) { page ->
                         when (WorkspaceTab.entries[page]) {
                             WorkspaceTab.FILES -> FilesTab(
-                                state = state,
+                                stateFlow = viewModel.filesState,
                                 onRefresh = viewModel::pullToSync,
                                 onCreateFolder = { showCreateFolderDialog = true },
                                 onOpenFolder = viewModel::openFolder,
                                 onOpenNote = { note -> activeVault?.let { onOpenNote(it.id, note.path, false) } },
                                 onToggleFavorite = viewModel::toggleFavorite,
-                                onRenameNote = { note -> notePathToRename = note.path },
+                                onRenameNote = viewModel::renameNote,
                                 onArchiveNote = viewModel::archiveNote,
                                 onRestoreNote = { note ->
                                     viewModel.restoreNote(note.vaultId, VaultPath.of(note.path))
                                 },
-                                onDeleteNote = { note -> notePathToDelete = note.path },
+                                onDeleteNote = viewModel::deleteNote,
                                 onOpenAttachment = viewModel::openAttachment,
                             )
 
                             WorkspaceTab.TASKS -> TasksTab(
-                                tasks = state.tasks,
-                                openCount = state.openTaskCount,
-                                showCompleted = state.showCompletedTasks,
+                                stateFlow = viewModel.tasksState,
                                 isRefreshing = state.isPullRefreshing,
                                 onRefresh = viewModel::pullToSync,
                                 onToggleShowCompleted = viewModel::setShowCompletedTasks,
@@ -266,9 +259,7 @@ fun WorkspaceScreen(
                             )
 
                             WorkspaceTab.TAGS -> TagsTab(
-                                tags = state.tags,
-                                selectedTag = state.selectedTag,
-                                notes = state.notesForSelectedTag,
+                                stateFlow = viewModel.tagsState,
                                 isRefreshing = state.isPullRefreshing,
                                 onRefresh = viewModel::pullToSync,
                                 onSelectTag = viewModel::selectTag,
@@ -325,9 +316,11 @@ fun WorkspaceScreen(
         }
 
         if (showSearch) {
+            val searchState by viewModel.searchUiState.collectAsStateWithLifecycle()
+            val tagsState by viewModel.tagsState.collectAsStateWithLifecycle()
             SearchOverlay(
                 searchState = searchState,
-                tags = state.tags,
+                tags = tagsState.tags,
                 onQueryChange = viewModel::updateSearchQuery,
                 onToggleTag = viewModel::toggleSearchTag,
                 onOpenNote = { note ->
@@ -353,35 +346,6 @@ fun WorkspaceScreen(
             onConfirm = { name ->
                 showCreateFolderDialog = false
                 viewModel.createFolder(name)
-            },
-        )
-    }
-
-    notePathToRename?.let { path ->
-        val target = noteToRename
-        NameInputDialog(
-            title = "Rename note",
-            initialValue = VaultPath.ofOrNull(path)?.nameWithoutExtension.orEmpty(),
-            placeholder = "Note name",
-            confirmLabel = "Rename",
-            confirmEnabled = target != null,
-            onDismiss = { notePathToRename = null },
-            onConfirm = { newName ->
-                target?.let {
-                    notePathToRename = null
-                    viewModel.renameNote(it, newName)
-                }
-            },
-        )
-    }
-
-    noteToDelete?.let { target ->
-        DeleteNoteDialog(
-            noteTitle = target.title,
-            onDismiss = { notePathToDelete = null },
-            onConfirm = {
-                notePathToDelete = null
-                viewModel.deleteNote(target)
             },
         )
     }
@@ -445,6 +409,30 @@ fun WorkspaceScreen(
             },
         )
     }
+}
+
+@Composable
+internal fun WorkspacePullToRefreshBox(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val pullState = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        state = pullState,
+        indicator = {
+            PullToRefreshDefaults.LoadingIndicator(
+                state = pullState,
+                isRefreshing = isRefreshing,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+        },
+        modifier = modifier,
+        content = content,
+    )
 }
 
 @Composable
