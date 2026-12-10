@@ -101,6 +101,24 @@ object GitShardIcons {
         )
     }
 
+    val FormatIndentDecrease: ImageVector by lazy {
+        vectorIcon(
+            "FormatIndentDecrease",
+            "M11 17h10v-2H11v2zm-8-5l4 4V8l-4 4zm0 9h18v-2H3v2zM3 3v2h18V3H3zm8 6h10V7H11v2zm0 4h10v-2H11v2z",
+        )
+    }
+
+    val FormatIndentIncrease: ImageVector by lazy {
+        vectorIcon(
+            "FormatIndentIncrease",
+            "M3 21h18v-2H3v2zM3 8v8l4-4-4-4zm8 9h10v-2H11v2zM3 3v2h18V3H3zm8 6h10V7H11v2zm0 4h10v-2H11v2z",
+        )
+    }
+
+    val FormatItalic: ImageVector by lazy {
+        vectorIcon("FormatItalic", "M10 4v3h2.21l-3.42 8H6v3h8v-3h-2.21l3.42-8H18V4h-8z")
+    }
+
     val Heading: ImageVector by lazy {
         vectorIcon("Heading", "M5 4v3h5.5v12h3V7H19V4H5z")
     }
@@ -112,6 +130,22 @@ object GitShardIcons {
                 "c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9z" +
                 "m-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z",
         )
+    }
+
+    val Info: ImageVector by lazy {
+        vectorIcon(
+            "Info",
+            "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z" +
+                "m0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z",
+        )
+    }
+
+    val KeyboardArrowDown: ImageVector by lazy {
+        vectorIcon("KeyboardArrowDown", "M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z")
+    }
+
+    val KeyboardArrowUp: ImageVector by lazy {
+        vectorIcon("KeyboardArrowUp", "M7.41 15.41L12 10.83l4.59 4.58L18 14l-6-6-6 6z")
     }
 
     val Link: ImageVector by lazy {
@@ -209,6 +243,14 @@ object GitShardIcons {
             "Undo",
             "M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 " +
                 "3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z",
+        )
+    }
+
+    val Visibility: ImageVector by lazy {
+        vectorIcon(
+            "Visibility",
+            "M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5z" +
+                "M12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z",
         )
     }
 

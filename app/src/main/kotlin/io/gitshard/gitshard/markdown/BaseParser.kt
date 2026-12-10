@@ -483,7 +483,7 @@ class BaseParser {
         return false
     }
 
-    private fun parseFrontmatter(content: String): Frontmatter {
+    internal fun parseFrontmatter(content: String): Frontmatter {
         val startOffset = if (content.startsWith('\uFEFF')) 1 else 0
         if (!content.startsWith("---", startOffset)) return Frontmatter.EMPTY
 

@@ -10,6 +10,10 @@ import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.NoteService
 import io.gitshard.gitshard.data.SaveNoteResult
+import io.gitshard.gitshard.data.db.dao.BacklinkItem
+import io.gitshard.gitshard.data.db.dao.GraphDao
+import io.gitshard.gitshard.data.db.dao.NoteDao
+import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.prefs.AppSettings
 import io.gitshard.gitshard.data.sync.VaultExternalChange
@@ -17,9 +21,15 @@ import io.gitshard.gitshard.data.sync.VaultSyncCoordinator
 import io.gitshard.gitshard.data.sync.VaultSyncState
 import io.gitshard.gitshard.git.ConflictParser
 import io.gitshard.gitshard.git.SyncResult
+import io.gitshard.gitshard.markdown.LinkResolution
+import io.gitshard.gitshard.markdown.TaskLineMutator
+import io.gitshard.gitshard.markdown.TaskMutationResult
+import io.gitshard.gitshard.markdown.VaultPathIndex
+import io.gitshard.gitshard.markdown.WikilinkResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -27,16 +37,21 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -64,6 +79,8 @@ sealed interface ExternalFileChange {
 sealed interface EditorEvent {
     data object ReloadedFromSync : EditorEvent
     data class ShowMessage(val message: String) : EditorEvent
+    data class OpenNote(val vaultId: String, val notePath: String) : EditorEvent
+    data class ScrollToHeading(val headingText: String) : EditorEvent
     data object Close : EditorEvent
 }
 
@@ -98,10 +115,16 @@ internal interface EditorNoteGateway {
     suspend fun saveConflictCopy(vaultId: String, originalPath: VaultPath, content: String): VaultPath
     suspend fun renameNoteByTitle(vaultId: String, from: VaultPath, newTitle: String): VaultPath
     suspend fun deleteNote(vaultId: String, path: VaultPath): Boolean
+    suspend fun createNote(vaultId: String, title: String, folder: VaultPath?): VaultPath
+    fun suggestNotes(vaultId: String, query: String, limit: Int): Flow<List<NoteEntity>>
+    fun observeBacklinks(vaultId: String, targetPath: String): Flow<List<BacklinkItem>>
+    suspend fun getAllNotePaths(vaultId: String): List<String>
 }
 
-private class NoteServiceGateway(
+private class DefaultEditorGateway(
     private val noteService: NoteService,
+    private val noteDao: NoteDao,
+    private val graphDao: GraphDao,
 ) : EditorNoteGateway {
     override suspend fun readNote(vaultId: String, path: VaultPath): String =
         noteService.readNote(vaultId, path)
@@ -124,9 +147,21 @@ private class NoteServiceGateway(
 
     override suspend fun deleteNote(vaultId: String, path: VaultPath): Boolean =
         noteService.deleteNote(vaultId, path)
+
+    override suspend fun createNote(vaultId: String, title: String, folder: VaultPath?): VaultPath =
+        noteService.createNote(vaultId = vaultId, title = title, folder = folder)
+
+    override fun suggestNotes(vaultId: String, query: String, limit: Int): Flow<List<NoteEntity>> =
+        noteDao.suggestNotes(vaultId, query, limit)
+
+    override fun observeBacklinks(vaultId: String, targetPath: String): Flow<List<BacklinkItem>> =
+        graphDao.observeBacklinks(vaultId, targetPath)
+
+    override suspend fun getAllNotePaths(vaultId: String): List<String> =
+        noteDao.getAllPaths(vaultId)
 }
 
-@OptIn(FlowPreview::class)
+@OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class EditorViewModel internal constructor(
     val vaultId: String,
     val notePath: VaultPath,
@@ -145,6 +180,8 @@ class EditorViewModel internal constructor(
         notePath: VaultPath,
         isNewNote: Boolean = false,
         noteService: NoteService,
+        noteDao: NoteDao,
+        graphDao: GraphDao,
         syncCoordinator: VaultSyncCoordinator,
         appPreferences: AppPreferences,
         appScope: CoroutineScope,
@@ -152,7 +189,7 @@ class EditorViewModel internal constructor(
     ) : this(
         vaultId = vaultId,
         notePath = notePath,
-        gateway = NoteServiceGateway(noteService),
+        gateway = DefaultEditorGateway(noteService, noteDao, graphDao),
         externalChanges = syncCoordinator.externalChanges,
         syncStateFlow = syncCoordinator.observeState(vaultId),
         syncVaultAction = { syncCoordinator.sync(vaultId) },
@@ -167,6 +204,8 @@ class EditorViewModel internal constructor(
     )
     val textFieldState = TextFieldState()
 
+    private val currentPathFlow = MutableStateFlow(notePath)
+
     private val _uiState = MutableStateFlow(
         EditorUiState(vaultId = vaultId, notePath = notePath, isNewNote = isNewNote),
     )
@@ -174,6 +213,40 @@ class EditorViewModel internal constructor(
 
     private val _events = MutableSharedFlow<EditorEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+
+    val wikilinkSuggestions: StateFlow<List<NoteEntity>> = snapshotFlow {
+        MarkdownEditActions.detectWikilinkContext(
+            text = textFieldState.text.toString(),
+            selection = textFieldState.selection,
+        )?.query
+    }
+        .distinctUntilChanged()
+        .debounce { query -> if (query.isNullOrEmpty()) 0L else WIKILINK_SUGGESTION_DEBOUNCE_MILLIS }
+        .flatMapLatest { query ->
+            if (query == null) {
+                flowOf(emptyList())
+            } else {
+                combine(
+                    gateway.suggestNotes(vaultId, query, WIKILINK_SUGGESTION_LIMIT),
+                    currentPathFlow,
+                ) { notes, activePath ->
+                    notes.filterNot { it.path == activePath.value }
+                }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList(),
+        )
+
+    val backlinks: StateFlow<List<BacklinkItem>> = currentPathFlow
+        .flatMapLatest { path -> gateway.observeBacklinks(vaultId, path.value) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList(),
+        )
 
     private val saveMutex = Mutex()
     private val loadedSignal = CompletableDeferred<Boolean>()
@@ -213,6 +286,105 @@ class EditorViewModel internal constructor(
         observeExternalChanges()
         observeSyncState()
         loadNote()
+    }
+
+    fun insertWikilinkSuggestion(note: NoteEntity) {
+        val currentSuggestions = wikilinkSuggestions.value
+        val hasDuplicateTitle = currentSuggestions.count {
+            it.title.equals(note.title, ignoreCase = true)
+        } > 1
+        val target = if (hasDuplicateTitle) {
+            if (note.path.endsWith(".md", ignoreCase = true)) {
+                note.path.dropLast(3)
+            } else {
+                note.path
+            }
+        } else {
+            note.title
+        }
+        MarkdownEditActions.insertWikilinkSuggestion(textFieldState, target)
+    }
+
+    fun toggleTaskInPreview(lineNumber: Int) {
+        if (!isLoaded || isDiscarded || _uiState.value.externalChange != null) return
+        val current = textFieldState.text.toString()
+        val result = TaskLineMutator.toggleTask(current, lineNumber)
+        if (result !is TaskMutationResult.Updated) return
+        val updated = result.content
+        if (updated == current) return
+        val diffIndex = current.indices.firstOrNull { current[it] != updated[it] } ?: return
+        textFieldState.edit {
+            if (diffIndex < length && updated.length == length) {
+                replace(diffIndex, diffIndex + 1, updated[diffIndex].toString())
+            } else {
+                replace(0, length, updated)
+            }
+        }
+    }
+
+    fun openWikilink(rawTarget: String) {
+        val trimmed = rawTarget.trim()
+        if (trimmed.isEmpty()) return
+        val hashIndex = trimmed.indexOf('#')
+        val targetNote = if (hashIndex >= 0) trimmed.substring(0, hashIndex).trim() else trimmed
+        val subpath = if (hashIndex >= 0) trimmed.substring(hashIndex).trim().takeIf { it.length > 1 } else null
+
+        viewModelScope.launch {
+            try {
+                if (isLoaded && !isDiscarded && _uiState.value.externalChange == null) {
+                    val snapshot = withContext(dispatchers.main) { textFieldState.text.toString() }
+                    if (snapshot != lastSavedContent) {
+                        persistSnapshot(candidate = snapshot, forceOverwrite = false)
+                    }
+                }
+                val allPaths = withContext(dispatchers.io) {
+                    gateway.getAllNotePaths(vaultId).mapNotNull(VaultPath::ofOrNull)
+                }
+                val index = withContext(dispatchers.default) { VaultPathIndex(allPaths) }
+                when (val resolution = WikilinkResolver.resolve(currentPath, targetNote, subpath, index)) {
+                    is LinkResolution.SelfHeading -> {
+                        _events.tryEmit(EditorEvent.ScrollToHeading(resolution.subpath.removePrefix("#")))
+                    }
+
+                    is LinkResolution.Resolved -> {
+                        when {
+                            resolution.path == currentPath -> {
+                                resolution.subpath?.let {
+                                    _events.tryEmit(EditorEvent.ScrollToHeading(it.removePrefix("#")))
+                                }
+                            }
+                            resolution.path.isMarkdown -> {
+                                _events.tryEmit(EditorEvent.OpenNote(vaultId, resolution.path.value))
+                            }
+                            else -> {
+                                _events.tryEmit(
+                                    EditorEvent.ShowMessage("Preview for ${resolution.path.name} is not supported yet"),
+                                )
+                            }
+                        }
+                    }
+
+                    is LinkResolution.Unresolved -> {
+                        if (resolution.suggestedPath.isMarkdown) {
+                            val created = gateway.createNote(
+                                vaultId = vaultId,
+                                title = resolution.suggestedPath.nameWithoutExtension,
+                                folder = resolution.suggestedPath.parent,
+                            )
+                            _events.tryEmit(EditorEvent.OpenNote(vaultId, created.value))
+                        } else {
+                            _events.tryEmit(
+                                EditorEvent.ShowMessage("Preview for ${resolution.suggestedPath.name} is not supported yet"),
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(EditorEvent.ShowMessage(e.message ?: "Unable to open link"))
+            }
+        }
     }
 
     fun commitTitleRename() {
@@ -612,6 +784,7 @@ class EditorViewModel internal constructor(
         try {
             val renamed = gateway.renameNoteByTitle(vaultId, currentPath, trimmed)
             currentPath = renamed
+            currentPathFlow.value = renamed
             hasRenamed = true
             _uiState.update { it.copy(notePath = renamed, isNewNote = false) }
             if (!isCleared && renamed.nameWithoutExtension != rawTitle) {
@@ -672,5 +845,7 @@ class EditorViewModel internal constructor(
 
     private companion object {
         const val AUTOSAVE_DEBOUNCE_MILLIS = 700L
+        const val WIKILINK_SUGGESTION_DEBOUNCE_MILLIS = 150L
+        const val WIKILINK_SUGGESTION_LIMIT = 12
     }
 }

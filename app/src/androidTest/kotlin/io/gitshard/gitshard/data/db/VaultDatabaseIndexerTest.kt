@@ -37,7 +37,7 @@ import java.time.ZoneOffset
 import java.util.Locale
 
 @RunWith(AndroidJUnit4::class)
-class VaultDatabaseAndIndexerTest {
+class VaultDatabaseIndexerTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()

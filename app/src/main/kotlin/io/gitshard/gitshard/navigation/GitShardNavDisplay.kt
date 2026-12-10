@@ -100,6 +100,9 @@ fun GitShardNavDisplay(
                 val isInBackStack by remember(backStack, key) {
                     derivedStateOf { key in backStack }
                 }
+                val isTopOfBackStack by remember(backStack, key) {
+                    derivedStateOf { backStack.lastOrNull() == key }
+                }
                 LaunchedEffect(isInBackStack) {
                     if (!isInBackStack) {
                         vm.flushOnExit()
@@ -107,10 +110,13 @@ fun GitShardNavDisplay(
                 }
                 EditorScreen(
                     viewModel = vm,
-                    isActive = isInBackStack,
+                    isActive = isTopOfBackStack,
                     onNoteStateChanged = { path, isNew ->
                         persistedPath = path
                         persistedIsNew = isNew
+                    },
+                    onOpenNote = { vaultId, notePath ->
+                        navigator.navigate(Route.Editor(vaultId, notePath))
                     },
                     onBack = { navigator.pop() },
                 )

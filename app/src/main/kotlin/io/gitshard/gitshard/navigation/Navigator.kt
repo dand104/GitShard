@@ -10,7 +10,10 @@ class Navigator(val backStack: NavBackStack<NavKey>) {
 
     fun navigate(route: Route) {
         if (backStack.lastOrNull() == route) return
-        backStack.add(route)
+        Snapshot.withMutableSnapshot {
+            backStack.removeAll { it == route }
+            backStack.add(route)
+        }
     }
 
     fun replaceAll(route: Route) {

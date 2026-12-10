@@ -9,6 +9,8 @@ import io.gitshard.gitshard.core.AppDispatchers
 import io.gitshard.gitshard.core.VaultPath
 import io.gitshard.gitshard.data.SaveNoteResult
 import io.gitshard.gitshard.data.VaultFileEntry
+import io.gitshard.gitshard.data.db.dao.BacklinkItem
+import io.gitshard.gitshard.data.db.entity.NoteEntity
 import io.gitshard.gitshard.data.prefs.AppPreferences
 import io.gitshard.gitshard.data.sync.VaultExternalChange
 import io.gitshard.gitshard.git.SyncResult
@@ -16,7 +18,11 @@ import io.gitshard.gitshard.testutil.InMemoryDataStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -154,7 +160,6 @@ class EditorViewModelTest {
         val eventJob = launch { vm.events.collect(events::add) }
         runCurrent()
 
-        // External pull completes before initial load finishes.
         gateway.diskContent = "Pulled during load"
         externalChanges.tryEmit(VaultExternalChange("v1", setOf(path)))
         runCurrent()
@@ -165,7 +170,6 @@ class EditorViewModelTest {
         assertEquals(EditorSaveState.SAVED, vm.uiState.value.saveState)
         assertEquals(listOf(EditorEvent.ReloadedFromSync), events)
 
-        // Unrelated vault or note path does not trigger reload.
         vm.textFieldState.edit { selection = TextRange(6) }
         gateway.diskContent = "Short"
         externalChanges.tryEmit(VaultExternalChange("other-vault", setOf(path)))
@@ -173,7 +177,6 @@ class EditorViewModelTest {
         runCurrent()
         assertEquals("Pulled during load", vm.textFieldState.text.toString())
 
-        // Matching event reloads and clamps cursor safely.
         externalChanges.tryEmit(VaultExternalChange("v1", setOf(path)))
         runCurrent()
         assertEquals("Short", vm.textFieldState.text.toString())
@@ -216,19 +219,16 @@ class EditorViewModelTest {
         assertEquals(conflictedDisk, conflict.diskContent)
         assertTrue(conflict.hasGitConflictMarkers)
 
-        // Neither debounce nor flushSave overwrites disk while conflict is unresolved.
         advanceTimeBy(1_000L.milliseconds)
         vm.flushSave()
         runCurrent()
         assertEquals(conflictedDisk, gateway.diskContent)
 
-        // Reloading when disk file was deleted in the meantime transitions to DeletedOnDisk.
         gateway.diskContent = null
         vm.resolveUseDiskVersion()
         runCurrent()
         assertEquals(ExternalFileChange.DeletedOnDisk, vm.uiState.value.externalChange)
 
-        // Reloading when disk file exists applies disk content and clears conflict.
         gateway.diskContent = "Fresh remote"
         vm.resolveUseDiskVersion()
         runCurrent()
@@ -236,7 +236,6 @@ class EditorViewModelTest {
         assertNull(vm.uiState.value.externalChange)
         assertEquals(EditorSaveState.SAVED, vm.uiState.value.saveState)
 
-        // Explicit overwrite writes local buffer and clears conflict.
         vm.textFieldState.edit { append(" + mine") }
         Snapshot.sendApplyNotifications()
         runCurrent()
@@ -269,7 +268,6 @@ class EditorViewModelTest {
         )
         runCurrent()
 
-        // Disk changes out-of-band with no SharedFlow notification.
         gateway.diskContent = "External silent update"
         vm.textFieldState.edit { append(" + unsaved") }
         Snapshot.sendApplyNotifications()
@@ -308,7 +306,6 @@ class EditorViewModelTest {
         advanceTimeBy(800L.milliseconds)
         runCurrent()
 
-        // Remote modifies disk while first autosave is in flight; user types more and leaves screen.
         gateway.diskContent = "Remote winner"
         vm.textFieldState.edit { append(" + B") }
         Snapshot.sendApplyNotifications()
@@ -319,7 +316,6 @@ class EditorViewModelTest {
         assertEquals("Remote winner", gateway.diskContent)
         assertEquals(listOf("Base + A + B"), gateway.conflictCopies)
 
-        // Discarded editor must not write anything on clear.
         val discardedGateway = FakeNoteGateway(diskContent = "Base")
         val discardedVm = EditorViewModel(
             vaultId = "v1",
@@ -432,16 +428,135 @@ class EditorViewModelTest {
         assertEquals(listOf(VaultPath.of("Untitled.md")), emptyDraftGateway.deleted)
     }
 
+    @Test
+    fun `suggests wikilinks lazily with debounce excludes self disambiguates duplicates and clears immediately`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+
+        val selfNote = sampleEntity("Notes/Home.md")
+        val dupWork = sampleEntity("Work/Index.md")
+        val dupPersonal = sampleEntity("Personal/Index.md")
+        var suggestSubscriptions = 0
+
+        val gateway = FakeNoteGateway(
+            diskContent = "Start ",
+            catalog = listOf(selfNote, dupWork, dupPersonal),
+            onSuggestSubscribe = { suggestSubscriptions++ },
+        )
+
+        val vm = EditorViewModel(
+            vaultId = "v1",
+            notePath = VaultPath.of("Notes/Home.md"),
+            gateway = gateway,
+            appPreferences = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences())),
+            appScope = backgroundScope,
+            dispatchers = dispatchers,
+        )
+        runCurrent()
+        assertEquals(0, suggestSubscriptions)
+
+        val job = launch { vm.wikilinkSuggestions.collect {} }
+        runCurrent()
+
+        vm.textFieldState.edit { append("[[") }
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertEquals(listOf("Work/Index.md", "Personal/Index.md"), vm.wikilinkSuggestions.value.map { it.path })
+        assertEquals(1, suggestSubscriptions)
+
+        vm.textFieldState.edit { append("Ind") }
+        Snapshot.sendApplyNotifications()
+        advanceTimeBy(100.milliseconds)
+        runCurrent()
+        assertEquals(1, suggestSubscriptions)
+
+        advanceTimeBy(100.milliseconds)
+        runCurrent()
+        assertEquals(2, suggestSubscriptions)
+
+        vm.insertWikilinkSuggestion(dupWork)
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertEquals("Start [[Work/Index]]", vm.textFieldState.text.toString())
+        assertTrue(vm.wikilinkSuggestions.value.isEmpty())
+
+        job.cancel()
+    }
+
+    @Test
+    fun `toggles tasks in preview and resolves existing self-heading and unresolved wikilinks`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val dispatchers = AppDispatchers(dispatcher, dispatcher, dispatcher)
+
+        val gateway = FakeNoteGateway(
+            diskContent = "- [ ] Ship preview\n",
+            catalog = listOf(sampleEntity("Docs/Guide.md")),
+        )
+        val vm = EditorViewModel(
+            vaultId = "v1",
+            notePath = VaultPath.of("Home.md"),
+            gateway = gateway,
+            appPreferences = AppPreferences(InMemoryDataStore<Preferences>(emptyPreferences())),
+            appScope = backgroundScope,
+            dispatchers = dispatchers,
+        )
+        val events = ArrayList<EditorEvent>()
+        val eventJob = launch { vm.events.collect(events::add) }
+        runCurrent()
+
+        vm.toggleTaskInPreview(1)
+        Snapshot.sendApplyNotifications()
+        assertEquals("- [x] Ship preview\n", vm.textFieldState.text.toString())
+
+        vm.openWikilink("#Goals")
+        runCurrent()
+        assertEquals(EditorEvent.ScrollToHeading("Goals"), events.last())
+
+        vm.openWikilink("Guide")
+        runCurrent()
+        assertEquals(EditorEvent.OpenNote("v1", "Docs/Guide.md"), events.last())
+        assertEquals("- [x] Ship preview\n", gateway.diskContent)
+
+        vm.openWikilink("Ideas/Fresh")
+        runCurrent()
+        assertEquals(listOf(VaultPath.of("Ideas/Fresh.md")), gateway.created)
+        assertEquals(EditorEvent.OpenNote("v1", "Ideas/Fresh.md"), events.last())
+
+        vm.openWikilink("Assets/diagram.png")
+        runCurrent()
+        assertEquals(EditorEvent.ShowMessage("Preview for diagram.png is not supported yet"), events.last())
+
+        eventJob.cancel()
+    }
+
+    private fun sampleEntity(path: String) = NoteEntity(
+        vaultId = "v1",
+        path = path,
+        folderPath = path.substringBeforeLast('/', ""),
+        name = path.substringAfterLast('/'),
+        title = path.substringAfterLast('/').removeSuffix(".md"),
+        snippet = "",
+        lastModified = 100L,
+        fileSize = 10L,
+        wordCount = 1,
+    )
+
     private class FakeNoteGateway(
         var diskContent: String? = null,
         private val readError: Throwable? = null,
         var readGate: CompletableDeferred<Unit>? = null,
         var saveGate: CompletableDeferred<Unit>? = null,
         var failNextSave: Boolean = false,
+        private val catalog: List<NoteEntity> = emptyList(),
+        private val onSuggestSubscribe: () -> Unit = {},
+        private val backlinksFlow: (String) -> Flow<List<BacklinkItem>> = { flowOf(emptyList()) },
     ) : EditorNoteGateway {
         val saved = ArrayList<String>()
         val conflictCopies = ArrayList<String>()
         val deleted = ArrayList<VaultPath>()
+        val created = ArrayList<VaultPath>()
 
         override suspend fun readNote(vaultId: String, path: VaultPath): String {
             readError?.let { throw it }
@@ -495,5 +610,27 @@ class EditorViewModelTest {
             diskContent = null
             return true
         }
+
+        override suspend fun createNote(vaultId: String, title: String, folder: VaultPath?): VaultPath {
+            val path = folder?.resolve("$title.md") ?: VaultPath.of("$title.md")
+            created.add(path)
+            return path
+        }
+
+        override fun suggestNotes(vaultId: String, query: String, limit: Int): Flow<List<NoteEntity>> {
+            onSuggestSubscribe()
+            val q = query.lowercase()
+            return flowOf(
+                catalog.filter {
+                    q.isEmpty() || it.title.lowercase().contains(q) || it.path.lowercase().contains(q)
+                }.take(limit),
+            )
+        }
+
+        override fun observeBacklinks(vaultId: String, targetPath: String): Flow<List<BacklinkItem>> =
+            backlinksFlow(targetPath)
+
+        override suspend fun getAllNotePaths(vaultId: String): List<String> =
+            catalog.map { it.path }
     }
 }

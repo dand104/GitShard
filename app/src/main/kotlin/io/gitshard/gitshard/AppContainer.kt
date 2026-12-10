@@ -138,6 +138,8 @@ class AppContainer(context: Context) {
         notePath = VaultPath.of(notePath),
         isNewNote = isNewNote,
         noteService = noteService,
+        noteDao = database.noteDao(),
+        graphDao = database.graphDao(),
         syncCoordinator = syncCoordinator,
         appPreferences = appPreferences,
         appScope = appScope,

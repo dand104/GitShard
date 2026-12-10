@@ -3,6 +3,9 @@ package io.gitshard.gitshard.feature.editor
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.ui.text.TextRange
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MarkdownEditActionsTest {
@@ -78,5 +81,83 @@ class MarkdownEditActionsTest {
         MarkdownEditActions.toggleLinePrefix(state, "- [ ] ")
         assertEquals("Line 1\n- [ ] **Line 2**", state.text.toString())
         assertEquals(TextRange(15, 21), state.selection)
+    }
+
+    @Test
+    fun `smart enter continues tasks ordered lists bullets blockquotes and clears empty prefixes`() {
+        val nextTask = MarkdownEditActions.computeSmartEnter("- [x] Done", 10)!!
+        assertEquals("- [x] Done\n- [ ] ", nextTask.text)
+        assertEquals(TextRange(17), nextTask.selection)
+
+        val nextOrdered = MarkdownEditActions.computeSmartEnter("  9. Ninth", 10)!!
+        assertEquals("  9. Ninth\n  10. ", nextOrdered.text)
+        assertEquals(TextRange(17), nextOrdered.selection)
+
+        val nextOrderedTask = MarkdownEditActions.computeSmartEnter("1) [ ] First", 12)!!
+        assertEquals("1) [ ] First\n2) [ ] ", nextOrderedTask.text)
+        assertEquals(TextRange(20), nextOrderedTask.selection)
+
+        val nextBullet = MarkdownEditActions.computeSmartEnter("  * Bullet", 10)!!
+        assertEquals("  * Bullet\n  * ", nextBullet.text)
+
+        val nextQuote = MarkdownEditActions.computeSmartEnter("> Quote", 7)!!
+        assertEquals("> Quote\n> ", nextQuote.text)
+
+        val clearedEmptyTask = MarkdownEditActions.computeSmartEnter("Header\n- [ ] \nTail", 13)!!
+        assertEquals("Header\n\nTail", clearedEmptyTask.text)
+        assertEquals(TextRange(7), clearedEmptyTask.selection)
+
+        val clearedEmptyQuote = MarkdownEditActions.computeSmartEnter("> ", 2)!!
+        assertEquals("", clearedEmptyQuote.text)
+        assertEquals(TextRange(0), clearedEmptyQuote.selection)
+
+        assertNull(MarkdownEditActions.computeSmartEnter("Plain paragraph", 15))
+    }
+
+    @Test
+    fun `indents and outdents single and multiple lines preserving selection and trailing newline boundaries`() {
+        val indented = MarkdownEditActions.computeIndentLines("one\ntwo\nthree", TextRange(1, 7))
+        assertEquals("  one\n  two\nthree", indented.text)
+        assertEquals(TextRange(3, 11), indented.selection)
+
+        val boundaryIndent = MarkdownEditActions.computeIndentLines("one\ntwo", TextRange(0, 4))
+        assertEquals("  one\ntwo", boundaryIndent.text)
+        assertEquals(TextRange(2, 6), boundaryIndent.selection)
+
+        val outdented = MarkdownEditActions.computeOutdentLines("  one\n two\nthree", TextRange(1, 13))
+        assertEquals("one\ntwo\nthree", outdented.text)
+        assertEquals(TextRange(0, 10), outdented.selection)
+
+        val state = TextFieldState("a\nb", initialSelection = TextRange(0, 3))
+        MarkdownEditActions.indentLines(state)
+        assertEquals("  a\n  b", state.text.toString())
+        MarkdownEditActions.outdentLines(state)
+        assertEquals("a\nb", state.text.toString())
+    }
+
+    @Test
+    fun `detects wikilink query context and inserts without duplicating closing brackets`() {
+        assertNull(MarkdownEditActions.detectWikilinkContext("See [[Note]]", TextRange(12)))
+        assertNull(MarkdownEditActions.detectWikilinkContext("See [[Note#Head", TextRange(15)))
+        assertNull(MarkdownEditActions.detectWikilinkContext("See [[Note|Alias", TextRange(16)))
+        assertNull(MarkdownEditActions.detectWikilinkContext("See [[Note", TextRange(6, 10)))
+
+        val openOnly = MarkdownEditActions.detectWikilinkContext("See [[Ro", TextRange(8))!!
+        assertEquals("Ro", openOnly.query)
+        assertFalse(openOnly.hasClosingBrackets)
+
+        val autoClosed = MarkdownEditActions.detectWikilinkContext("See [[Ro]]", TextRange(8))!!
+        assertEquals("Ro", autoClosed.query)
+        assertTrue(autoClosed.hasClosingBrackets)
+
+        val state = TextFieldState("See [[Ro]]", initialSelection = TextRange(8))
+        assertTrue(MarkdownEditActions.insertWikilinkSuggestion(state, "Roadmap"))
+        assertEquals("See [[Roadmap]]", state.text.toString())
+        assertEquals(TextRange(15), state.selection)
+
+        val stateNoClosing = TextFieldState("See [[Ro", initialSelection = TextRange(8))
+        assertTrue(MarkdownEditActions.insertWikilinkSuggestion(stateNoClosing, "Roadmap"))
+        assertEquals("See [[Roadmap]]", stateNoClosing.text.toString())
+        assertEquals(TextRange(15), stateNoClosing.selection)
     }
 }

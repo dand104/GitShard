@@ -32,5 +32,15 @@ class NavigatorTest {
 
         navigator.replaceAll(Route.VaultSetup(canNavigateBack = false))
         assertEquals(listOf(Route.VaultSetup(canNavigateBack = false)), backStack.toList())
+
+        navigator.replaceAll(Route.Workspace)
+        val noteA = Route.Editor("v1", "A.md")
+        val noteB = Route.Editor("v1", "B.md")
+        navigator.navigate(noteA)
+        navigator.navigate(noteB)
+        navigator.navigate(noteA)
+        assertEquals(listOf(Route.Workspace, noteB, noteA), backStack.toList())
+        assertTrue(navigator.pop())
+        assertEquals(listOf(Route.Workspace, noteB), backStack.toList())
     }
 }
